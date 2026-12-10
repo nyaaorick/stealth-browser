@@ -26,12 +26,18 @@ await page.goto('https://example.com/', { waitUntil: 'domcontentloaded' });
 const fp = await page.evaluate(async () => {
   const uad = navigator.userAgentData;
   const heg = uad ? await uad.getHighEntropyValues(['platform', 'platformVersion', 'architecture', 'uaFullVersion', 'fullVersionList']).catch(() => null) : null;
+  const gl = document.createElement('canvas').getContext('webgl');
+  const dbg = gl?.getExtension('WEBGL_debug_renderer_info');
+  const webglRenderer = gl ? (dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER)) : null;
   return {
     webdriver: navigator.webdriver,
     ua: navigator.userAgent,
     brands: uad ? uad.brands : null,
     heg,
+    hasChrome: typeof window.chrome === 'object' && window.chrome !== null,
     hasRuntime: !!(window.chrome && window.chrome.runtime),
+    webglRenderer,
+    colorGamutP3: matchMedia('(color-gamut: p3)').matches,
     plugins: navigator.plugins.length,
     notif: Notification.permission,
     notifQuery: (await navigator.permissions.query({ name: 'notifications' }).catch(() => ({}))).state,
@@ -48,7 +54,8 @@ console.log(JSON.stringify(fp, null, 1), '\n');
 
 ck('navigator.webdriver === false', fp.webdriver === false, String(fp.webdriver));
 ck('UA has no "Headless"', !/Headless/.test(fp.ua), fp.ua.replace(/\(.*?\)/, '(...)'));
-ck('window.chrome.runtime present', fp.hasRuntime);
+ck('window.chrome present', fp.hasChrome);
+ck('WebGL renderer is not SwiftShader', !fp.webglRenderer || !/SwiftShader/i.test(fp.webglRenderer), String(fp.webglRenderer));
 ck('UA-CH advertises Google Chrome', !!fp.brands?.some((b) => b.brand === 'Google Chrome'), JSON.stringify(fp.brands));
 const uaMajor = fp.ua.match(/Chrome\/(\d+)/)?.[1];
 const hintMajor = fp.brands?.find((b) => b.brand === 'Google Chrome')?.version;

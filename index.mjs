@@ -6,16 +6,22 @@
 // built-in `userAgent` option synthesizes incorrect UA-CH metadata (wrong CPU arch / OS version)
 // and blanks User-Agent Client Hints inside Web Workers.
 //
-// What this module does:
+// What this module does (Host-faithful approach):
 //   * runs the real desktop Google Chrome when installed, otherwise falls back to Playwright's
 //     full Chrome for Testing binary (never chrome-headless-shell);
+//   * strips fingerprintable Playwright default switches (popup-blocking, force sRGB, field
+//     trials, component updates, default apps, SwiftShader on GPU hosts, extension blocking on
+//     real Chrome), enables macOS sandbox (avoiding --no-sandbox banner), and overrides
+//     --disable-features down to the minimal Playwright-required set so native Chrome behavior
+//     (e.g. ThirdPartyStoragePartitioning, Display P3, popup blocker, Widevine) stays intact;
 //   * safely merges launch args / ignoreDefaultArgs without clobbering stealth flags;
-//   * leaves viewport alone (viewport: null) so window.outer*/inner* match a real window;
+//   * leaves viewport alone (viewport: null) and defaults windowSize to null in headed mode so
+//     Chrome uses natural OS window geometry without screen clamping;
 //   * keeps real Chrome headed mode untouched (100% native UA & Client Hints);
 //   * in headless or CfT modes (when caller does not supply a custom UA), aligns HTTP & JS
 //     User-Agent + Client Hints across main frames, iframes, new tabs, popups, and Workers via
 //     CDP Emulation.setUserAgentOverride with real host metadata and Chromium's GREASE brands;
-//   * injects a conservative, prototype-preserving init script (and evaluates it on initial
+//   * injects a minimal, prototype-preserving init script (and evaluates it on initial
 //     already-open pages) with native-compatible descriptors and zero leaked marker properties.
 //
 // Usage:
@@ -39,6 +45,38 @@ const COMMA_MERGED_SWITCHES = new Set([
   '--disable-features',
   '--enable-features',
 ]);
+const DEFAULT_HEADLESS_WINDOW_SIZE = '1440,900';
+
+// Playwright default switches removed to stay Host-faithful (exact-string matches).
+// Playwright's operational switches remain intact: --password-store=basic, --use-mock-keychain
+// (prevent macOS Keychain modal), --no-first-run, --no-default-browser-check,
+// --disable-search-engine-choice-screen, --disable-background-timer-throttling,
+// --disable-backgrounding-occluded-windows, --disable-renderer-backgrounding (keep background
+// windows responsive), --allow-pre-commit-input, --disable-ipc-flooding-protection,
+// --disable-hang-monitor, --disable-prompt-on-repost, --disable-infobars, --disable-sync,
+// and headless --blink-settings (desktop hover/pointer media queries).
+const HOST_FAITHFUL_IGNORE_ARGS = [
+  '--enable-automation',                         // legacy automation banner/flag guard
+  '--disable-popup-blocking',                    // restore real popup blocker (ungestured window.open -> null)
+  '--disable-field-trial-config',                // restore native Finch feature config
+  '--disable-component-update',                  // allow Widevine CDM / CRLSet component updates
+  '--disable-default-apps',                      // remove test-only default-app suppression
+  '--force-color-profile=srgb',                  // restore native Display P3 color gamut on macOS
+  '--disable-breakpad',                          // match normal desktop crash-reporter config
+  '--metrics-recording-only',                    // match normal desktop metrics mode
+  '--unsafely-disable-devtools-self-xss-warnings', // remove DevTools automation tell
+];
+
+// Minimal --disable-features set required for Playwright API stability (overrides Playwright's
+// 16-item --disable-features switch via Chromium's last-wins CommandLine switch map, restoring
+// native ThirdPartyStoragePartitioning, HttpsUpgrades, LensOverlay, OptimizationHints, etc.).
+const PLAYWRIGHT_MINIMAL_DISABLED_FEATURES = [
+  'AvoidUnnecessaryBeforeUnloadCheckSync',       // prevents beforeunload races on page.close/navigation
+  'DestroyProfileOnBrowserClose',                // prevents premature profile teardown on last-tab close
+  'PaintHolding',                                // prevents stale screenshots/swallowed input post-nav
+  'AvoidCorsURLLoaderRestartOnRedirect',         // prevents page.route() ERR_ABORTED on CORS redirects
+];
+
 const VERSION_TIMEOUT_MS = 5000;
 const versionCache = new Map();
 let cachedPlatformVersion;
@@ -417,7 +455,7 @@ export function browserInfo() {
 }
 
 // Runs inside every page before any page script (and on already-open initial pages).
-function stealthInit({ major, full, headless }) {
+function stealthInit({ major, full, headless, chromeRuntimeShim }) {
   const define = (obj, prop, desc) => {
     try { Object.defineProperty(obj, prop, desc); } catch { /* ignore */ }
   };
@@ -444,12 +482,16 @@ function stealthInit({ major, full, headless }) {
     });
   }
 
-  // 2. window.chrome.runtime exists in everyday desktop Chrome on extension-enabled origins.
-  if (typeof window.chrome === 'undefined') {
-    define(window, 'chrome', { configurable: true, enumerable: true, writable: true, value: {} });
-  }
-  if (window.chrome && !window.chrome.runtime) {
-    define(window.chrome, 'runtime', { configurable: true, enumerable: true, writable: true, value: {} });
+  // 2. Optional opt-in shim for legacy checks expecting window.chrome.runtime on every origin.
+  //    Disabled by default (Host-faithful): real desktop Chrome only exposes chrome.runtime on
+  //    origins matching an installed extension's externally_connectable manifest.
+  if (chromeRuntimeShim) {
+    if (typeof window.chrome === 'undefined') {
+      define(window, 'chrome', { configurable: true, enumerable: true, writable: true, value: {} });
+    }
+    if (window.chrome && !window.chrome.runtime) {
+      define(window.chrome, 'runtime', { configurable: true, enumerable: true, writable: true, value: {} });
+    }
   }
 
   // 3. Defense-in-depth Client Hints fallback: when CDP metadata is active this is a no-op
@@ -665,11 +707,13 @@ async function attachCdpUserAgentOverride(ctx, overrideParams) {
 }
 
 /**
- * Launch a persistent Chromium context with desktop-consistent browser defaults.
+ * Launch a persistent Chromium context with Host-faithful desktop browser defaults.
  * @param {string} userDataDir  profile directory (kept across runs; "" uses a temp profile)
  * @param {object} [opts]
  * @param {boolean} [opts.headless=false]
- * @param {string|{width:number,height:number}|null|false} [opts.windowSize='1366,1000']
+ * @param {string|{width:number,height:number}|null|false} [opts.windowSize]
+ *        Defaults to null in headed mode (natural OS window geometry) and '1440,900' in headless.
+ * @param {boolean} [opts.chromeRuntimeShim=false]  opt-in empty window.chrome.runtime shim for legacy checks
  * @param {string[]} [opts.args=[]]           extra Chrome args
  * @param {object}  [opts.contextOptions={}]  merged into launchPersistentContext options
  */
@@ -681,9 +725,18 @@ export async function launch(userDataDir, opts = {}) {
     throw new TypeError('opts must be a plain object');
   }
 
-  const { headless = false, windowSize = '1366,1000', args = [], contextOptions = {} } = opts;
+  const {
+    headless = false,
+    windowSize,
+    chromeRuntimeShim = false,
+    args = [],
+    contextOptions = {},
+  } = opts;
   if (!isPlainObject(contextOptions)) {
     throw new TypeError('opts.contextOptions must be a plain object');
+  }
+  if (typeof chromeRuntimeShim !== 'boolean') {
+    throw new TypeError('opts.chromeRuntimeShim must be a boolean');
   }
   if (!Array.isArray(args) || !args.every((a) => typeof a === 'string')) {
     throw new TypeError('opts.args must be a string[]');
@@ -717,7 +770,10 @@ export async function launch(userDataDir, opts = {}) {
     throw new TypeError('headless must be a boolean');
   }
 
-  const normalizedWindowSize = normalizeWindowSize(windowSize);
+  const effectiveWindowSize = windowSize === undefined
+    ? (effectiveHeadless ? DEFAULT_HEADLESS_WINDOW_SIZE : null)
+    : windowSize;
+  const normalizedWindowSize = normalizeWindowSize(effectiveWindowSize);
 
   let bin;
   let v;
@@ -752,8 +808,15 @@ export async function launch(userDataDir, opts = {}) {
     }
   }
 
+  const minimalDisabledFeatures = [
+    ...PLAYWRIGHT_MINIMAL_DISABLED_FEATURES,
+    ...(!bin.real ? ['MediaRouter'] : []), // avoid macOS Firewall prompt on unsigned CfT builds
+    ...(process.platform === 'win32' ? ['TcpPortRandomizationWin'] : []),
+  ];
+
   const baseArgs = [
     '--disable-blink-features=AutomationControlled',
+    `--disable-features=${minimalDisabledFeatures.join(',')}`,
     ...(normalizedWindowSize ? [`--window-size=${normalizedWindowSize}`] : []),
     '--no-first-run',
     '--no-default-browser-check',
@@ -770,7 +833,11 @@ export async function launch(userDataDir, opts = {}) {
     mergedArgs = mergeArgs([mergedArgs, [`--user-agent=${reducedUa}`]]);
   }
 
-  const baseIgnoreDefaultArgs = ['--enable-automation'];
+  const baseIgnoreDefaultArgs = [...HOST_FAITHFUL_IGNORE_ARGS];
+  if (process.platform === 'darwin' || !effectiveHeadless) {
+    // Drop SwiftShader fallback on GPU desktops & macOS (keep only for headless Linux/CI).
+    baseIgnoreDefaultArgs.push('--enable-unsafe-swiftshader');
+  }
   if (bin.real) {
     baseIgnoreDefaultArgs.push(
       '--disable-extensions',
@@ -790,6 +857,8 @@ export async function launch(userDataDir, opts = {}) {
   const options = {
     viewport: null, // natural window metrics, no Emulation override
     acceptDownloads: true,
+    // Enable Chromium sandbox on macOS by default (avoids real Chrome's --no-sandbox infobar).
+    ...(process.platform === 'darwin' ? { chromiumSandbox: true } : {}),
     ...restContextOptions,
     headless: effectiveHeadless,
     ignoreDefaultArgs,
@@ -802,7 +871,7 @@ export async function launch(userDataDir, opts = {}) {
     options.channel = 'chromium'; // full CfT binary, not the headless shell
   }
 
-  const initPayload = { major: v.major, full: v.full, headless: effectiveHeadless };
+  const initPayload = { major: v.major, full: v.full, headless: effectiveHeadless, chromeRuntimeShim };
   const ctx = await chromium.launchPersistentContext(userDataDir, options);
   try {
     if (needsUaHardening) {
