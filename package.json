@@ -1,0 +1,19 @@
+{
+  "name": "stealth-browser",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Playwright Chrome launcher with desktop-consistent browser defaults (for learning and testing only).",
+  "license": "MIT",
+  "exports": "./index.mjs",
+  "bin": {
+    "stealth-check": "./bin/check.mjs"
+  },
+  "scripts": {
+    "check": "node bin/check.mjs",
+    "check:headless": "node bin/check.mjs --headless"
+  },
+  "dependencies": {
+    "playwright": "1.65.2"
+  }
+}
