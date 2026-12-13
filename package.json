@@ -1,19 +1,40 @@
 {
   "name": "stealth-browser",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
-  "description": "Playwright Chrome launcher with desktop-consistent browser defaults (for learning and testing only).",
+  "description": "Lightweight isolated CLI browser with bundled Chrome for Testing, macOS virtual-display background headed mode, and lazy auto-sleep daemon.",
   "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
   "exports": "./index.mjs",
   "bin": {
-    "stealth-check": "./bin/check.mjs"
+    "stealth-browser": "./bin/cli.mjs",
+    "sb": "./bin/cli.mjs"
   },
+  "files": [
+    "index.mjs",
+    "bin/",
+    "src/",
+    "scripts/",
+    "native/",
+    ".githooks/",
+    "runtime/cft/",
+    "runtime/bin/",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
-    "check": "node bin/check.mjs",
-    "check:headless": "node bin/check.mjs --headless"
+    "postinstall": "node scripts/fetch-cft-assets.mjs --install-hooks",
+    "fetch-cft": "node scripts/fetch-cft-assets.mjs",
+    "cft:release": "node scripts/publish-cft-release.mjs",
+    "doctor": "node bin/cli.mjs doctor",
+    "resign": "node scripts/resign-cft.mjs",
+    "resign:check": "node scripts/resign-cft.mjs --check",
+    "fingerprint": "node bin/cli.mjs doctor --fingerprint"
   },
   "dependencies": {
-    "playwright": "1.65.2"
+    "patchright-core": "1.65.2"
   }
 }

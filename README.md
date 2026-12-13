@@ -9,110 +9,101 @@
 
 ---
 
-一个轻量的 Playwright Chromium **Host-faithful** 启动封装（优先沿用本机真实 GPU / 屏幕 / 色彩空间 / 系统行为，只做去自动化痕迹与信号自洽），返回原生 Playwright `BrowserContext`。
+一个轻量的单内核隔离 CLI 浏览器与自动化运行库（v2.0）：
 
-## 特性
+## 核心架构闭环
 
-- **内核自动选择（跨平台）**：默认优先检测本机桌面版 Google Chrome（支持 macOS / Linux / Windows，也支持 macOS `.app` 路径），未找到时回退到 Playwright 托管的完整版 Chrome for Testing（避免落入 `chrome-headless-shell`）。
-- **Host-faithful 启动参数精简**：
-  - 通过 `ignoreDefaultArgs` 精确剔除会引入指纹差异的 Playwright 默认开关（`--disable-popup-blocking`、`--force-color-profile=srgb`、`--disable-field-trial-config`、`--disable-component-update`、`--disable-default-apps`、`--enable-unsafe-swiftshader`、以及真 Chrome 下的扩展禁用开关），保留原生弹窗拦截、Display P3 色域、硬件 WebGL 与 Widevine CDM；
-  - 将 Playwright 的 16 项 `--disable-features` 精简为仅保留 Playwright 稳定性必需的 4 项核心开关，恢复 Chrome 原生 `ThirdPartyStoragePartitioning`、`HttpsUpgrades` 等行为；
-  - macOS 下默认开启 `chromiumSandbox: true`（去除真 Chrome 的 `--no-sandbox` 警告条）。
-- **自然窗口几何与全链路 Client Hints 自洽**：
-  - 保留 `viewport: null`；有头模式默认 `windowSize: null`（使用真实桌面窗口尺寸，避免在高分屏上被强行 clamp），无头模式默认 `'1440,900'`。
-  - 真 Chrome 有头模式保持 100% 原生不干预；无头或 CfT 模式下，通过持久化 CDP `Emulation.setUserAgentOverride` 携带本机真实架构/系统版本与 Chromium GREASE 品牌表，对齐主文档、iframe、新标签页与 Worker 的 HTTP/JS UA-CH。
-  - 通过保守的原型链 `Proxy` 包装处理 `navigator.webdriver` 与无头权限状态（保持 `[native code]` 描述符与真实 `PermissionStatus` 实例，零自定义泄露属性）；不再默认凭空注入空的 `window.chrome.runtime`（如需兼容旧检测可显式传 `chromeRuntimeShim: true`）。
-- **零侵入 API**：`launch()` 返回原生 Playwright `BrowserContext`（额外挂载 `ctx.__stealth` 用于查看当前内核信息）。
+1. **包内单内核（唯一 >100MB Framework 托管在 GitHub Release，自动精确同步）**：
+   - 锁定版本的 Chrome for Testing 159.0.8154.6（playwright rev 1255）随包放在 `./runtime/cft/`，由 `runtime/cft/manifest.json` 单一声明；不扫描本机 Chrome，无 `STEALTH_BROWSER` / `STEALTH_CHROME_PATH` 内核分支；
+   - 仅单个超过 GitHub 100MB 限制的 `Google Chrome for Testing Framework`（244.6 MiB，已 adhoc 重签封印）被 `.gitignore` 并以 `.gz`（~109 MiB）托管在本仓库 GitHub Release：`npm install`（`postinstall`）、`git pull`（`.githooks`）、`npm run doctor` 以及首次启动浏览器均会按 `manifest.json` 自动拉取并校验 SHA-256 到精确路径；
+   - macOS 离屏虚拟屏助手 `./runtime/bin/vdisplay`（基于 `CGVirtualDisplay`，53KB）**预编译**随包内置，实现**真正有头、硬件 GPU / Retina / P3、不抢焦点也不弹出到主屏**的后台运行模式，不依赖本机 Xcode / clang。
+2. **极轻零依赖 CLI → Unix Socket → 懒启动自动休眠 Daemon**：
+   - `bin/cli.mjs`（`stealth-browser` / `sb`）仅依赖 Node 内置模块，毫秒级启动；
+   - 通过 Unix Socket（`./runtime/daemon.sock`）通信，首次浏览器命令时懒启动 Daemon；
+   - 默认闲置 **10 分钟** 自动关闭浏览器（CDP `Browser.close`）、销毁虚拟屏并退出 Daemon，**归 0 RAM**。
+3. **`patchright-core` + 极简 CDP 缺口补齐**：
+   - 95% 的 Agent / 开发交互由 `patchright-core` 完成（Playwright 兼容 API，与 `playwright-core@1.65.2` 锁定同一 CfT revision 1255，但已修补页面主框架的 `Runtime.enable` 泄露，避免被 `rebrowser-bot-detector` / `deviceandbrowserinfo` 的 CDP-console 检测命中）；
+   - CDP 仅补底层缺口：`Target.createTarget({ background: true })` 后台建标签不抢焦点、`Browser.close` 优雅落盘退出、以及浏览器级 `Emulation.setUserAgentOverride` 将 CfT 在主文档 / OOPIF / 弹窗 / DedicatedWorker / SharedWorker / ServiceWorker 全链路对外标识对齐为正常 `Google Chrome`。
 
 ## 安装
 
-需要 Node.js >= 20（ESM）：
+需要 Node.js >= 20。`npm install` 会安装 `patchright-core`、自动从本仓库 GitHub Release 拉取并校验 `Google Chrome for Testing Framework` 到精确路径，同时启用本地 `.githooks`（确保后续 `git pull` / `git checkout` / `git rebase` 自动同步最新 Release 资产）：
 
 ```sh
 npm install
+npm run doctor
 ```
 
-如果本机未安装桌面版 Google Chrome，或希望使用 Chrome for Testing 作为回退内核：
+如需手动同步或强制校验 Release 资产：
 
 ```sh
-npx playwright install chromium
+npm run fetch-cft
 ```
 
-在其他本地项目中作为依赖引用（例如使用本地路径依赖）：
+升级内核时替换 `./runtime/cft/`、更新 `runtime/cft/manifest.json`，然后依次重签并发布新 Release 资产：
 
-```json
-{
-  "dependencies": {
-    "stealth-browser": "file:../tools/stealth-browser"
-  }
-}
+```sh
+npm run resign
+npm run cft:release
 ```
 
-## 使用方式
+如需重新编译 `vdisplay`（仅改了 `native/vdisplay.m` 才需要）：
 
-### 1. 代码中调用
+```sh
+clang -fobjc-arc -O2 -Wall -framework Foundation -framework CoreGraphics native/vdisplay.m -o runtime/bin/vdisplay
+```
+
+## CLI 使用方式
+
+```sh
+# 诊断包内 CfT、codesign 封印、vdisplay、patchright-core 与 Daemon 状态（不启动浏览器）
+node bin/cli.mjs doctor
+
+# 浏览器内指纹与反爬检测回归（默认虚拟屏有头；--local 跳过远程检测站）
+node bin/cli.mjs doctor --fingerprint
+
+# 升级 ./runtime/cft/ 后必须执行一次：重新 adhoc 签名，使 codesign --deep --strict 通过
+npm run resign
+
+# 查看状态（不触发懒启动）
+node bin/cli.mjs status
+
+# 打开网页（首次执行自动懒启动 Daemon + 虚拟屏 + CfT）
+node bin/cli.mjs open https://example.com
+node bin/cli.mjs snapshot
+node bin/cli.mjs text h1
+
+# 后台新建标签页（CDP Target.createTarget background:true，不抢焦点）
+node bin/cli.mjs new-tab https://httpbin.org/headers
+node bin/cli.mjs tabs
+
+# 交互与截图
+node bin/cli.mjs click "a"
+node bin/cli.mjs eval "navigator.userAgentData.brands"
+node bin/cli.mjs screenshot ./out.png
+
+# 立即关闭浏览器 + 销毁虚拟屏 + 退出 Daemon（归 0 RAM）
+node bin/cli.mjs stop
+```
+
+常用环境变量：
+- `SB_IDLE_TIMEOUT_MS`：自定义空闲休眠时间（默认 `600000` 即 10 分钟）
+- `SB_SOCKET`：自定义 Unix Socket 路径（默认 `./runtime/daemon.sock`）
+- `SB_PROFILE`：自定义持久 Profile 目录（默认 `./runtime/profile`）
+
+## 库 API 调用
 
 ```js
-import { launch, browserInfo } from 'stealth-browser';
+import { launch, browserInfo, createBackgroundTab, closeBrowserGracefully } from 'stealth-browser';
 
-// 查看即将使用的浏览器二进制与版本（不启动窗口）
 console.log(browserInfo());
 
-// 启动持久化上下文（返回原生 Playwright BrowserContext）
-const ctx = await launch('./data/my_profile', {
-  headless: false,
-  // windowSize: '1440,900',   // 可选：有头默认 null（自然桌面尺寸），无头默认 '1440,900'；也支持 { width, height }
-  // chromeRuntimeShim: false, // 可选：默认 false（与真 Chrome 行为一致）；设为 true 可为旧检测补空 chrome.runtime
-  args: [
-    // 可选：追加 Chrome 启动参数，例如代理
-    // '--proxy-server=http://127.0.0.1:7890',
-  ],
-  contextOptions: {
-    // 可选：透传给 chromium.launchPersistentContext 的选项
-    // locale: 'en-US',
-  },
-});
-
-const page = ctx.pages()[0] || (await ctx.newPage());
-await page.goto('https://example.com/');
-await ctx.close();
+// 默认使用 ./runtime/cft/，macOS 下默认自动启用 ./runtime/bin/vdisplay 后台有头模式
+const ctx = await launch('./runtime/profile');
+const bgTab = await createBackgroundTab(ctx, 'https://example.com/');
+console.log(await bgTab.title());
+await closeBrowserGracefully(ctx); // 发送 CDP Browser.close 并自动销毁虚拟屏
 ```
-
-> **提示**：`opts.args` 与 `contextOptions.args` 会安全合并（其中 `--disable-blink-features` / `--disable-features` / `--enable-features` 做逗号并集合并，其余开关后写优先）；`contextOptions.ignoreDefaultArgs` 为数组时也会与内置剔除列表合并（不建议传 `ignoreDefaultArgs: true`，会跳过 Playwright 的 `userDataDir` 与 `remote-debugging-pipe` 参数）。
-
-### 2. 运行指纹自检脚本
-
-```sh
-# 有界面模式
-npm run check
-# 或
-npx stealth-check
-
-# 无界面模式
-npm run check:headless
-# 或
-npx stealth-check --headless
-```
-
-自检会在当前工作目录下的 `./data/` 中创建临时测试 profile 与截图。
-
-### 3. 环境变量
-
-| 变量 | 可选值 / 示例 | 说明 |
-|---|---|---|
-| `STEALTH_BROWSER` | `auto`（默认）\| `chrome` \| `chromium` | 控制内核选择策略：`auto` 优先真 Chrome，`chrome` 强制真 Chrome，`chromium` 强制 Playwright CfT |
-| `STEALTH_CHROME_PATH` | `/path/to/Google Chrome` | 手动指定 Chrome 可执行文件路径 |
-
-快速查看当前解析到的内核身份：
-
-```sh
-node -e "import('./index.mjs').then(m => console.log(m.browserInfo()))"
-```
-
-## 注意事项
-
-- **Profile 路径与锁**：`userDataDir` 相对当前运行目录解析；同一个 profile 目录不可同时被多个进程打开（Chrome 单例锁）。
-- **平台说明**：已内置 macOS / Linux / Windows 常见桌面 Chrome 检测路径；也可通过 `STEALTH_CHROME_PATH` 指定可执行文件（macOS 支持直接传 `.app` 路径），或设置 `STEALTH_BROWSER=chromium` 使用 Playwright CfT。
 
 ## License
 

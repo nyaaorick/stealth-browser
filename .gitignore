@@ -1,4 +1,13 @@
 node_modules/
 data/
 .DS_Store
-*.log
+
+# runtime/ is bundled (cft/ + bin/ ship with the package); only transient state and the
+# >100MB CfT Framework binary (hosted in GitHub Releases, auto-fetched via manifest.json) stay ignored
+runtime/profile/
+runtime/*.log
+runtime/*.sock
+runtime/*.pid
+runtime/screenshot-*.png
+runtime/cft/chromium-*/chrome-mac-arm64/Google Chrome for Testing.app/Contents/Frameworks/Google Chrome for Testing Framework.framework/Versions/*/Google Chrome for Testing Framework
+runtime/cft/**/*.sb-download-*.tmp
