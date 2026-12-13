@@ -5,6 +5,7 @@ data/
 # runtime/ is bundled (cft/ + bin/ ship with the package); only transient state and the
 # >100MB CfT Framework binary (hosted in GitHub Releases, auto-fetched via manifest.json) stay ignored
 runtime/profile/
+runtime/profile-*/
 runtime/*.log
 runtime/*.sock
 runtime/*.pid

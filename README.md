@@ -1,109 +1,148 @@
 # stealth-browser
 
-> **免责声明 / Disclaimer**
+**An agent-first CLI browser & automation runtime — real headed Chrome on an offscreen virtual display, low-leakage driver, full-chain fingerprint alignment, and zero-RAM auto-sleep.**
+
+![stealth-browser demo](./assets/demo.gif)
+
+> **Disclaimer**
 >
-> 本项目**仅用于浏览器自动化技术、浏览器指纹与 Client Hints 机制的学习、研究与合法测试**。
-> 请勿将本项目用于违反目标网站服务条款（Terms of Service）、绕过安全防护与反自动化验证、未经授权的访问或任何违法违规用途。使用本项目所产生的一切法律责任与后果均由使用者自行承担。
->
-> This project is provided **strictly for educational, research, and authorized testing purposes**. Do not use it to violate any website's Terms of Service, bypass security/anti-bot controls, or perform unauthorized automation. You are solely responsible for how you use this tool.
+> This project is provided **strictly for educational, research, and authorized testing purposes** (browser automation architecture, Client Hints, and fingerprint consistency testing). Do not use it to violate any website's Terms of Service, bypass security controls, or perform unauthorized automation. You are solely responsible for how you use this tool.
 
 ---
 
-一个轻量的单内核隔离 CLI 浏览器与自动化运行库（v2.0）：
+## Why stealth-browser?
 
-## 核心架构闭环
+Most everyday web tasks for AI agents break on brittle headless browsers or interrupt your desktop with pop-up Chrome windows. `stealth-browser` (`sb`) gives coding agents and automation scripts a clean, reliable browser that stays completely out of your way:
 
-1. **包内单内核（唯一 >100MB Framework 托管在 GitHub Release，自动精确同步）**：
-   - 锁定版本的 Chrome for Testing 159.0.8154.6（playwright rev 1255）随包放在 `./runtime/cft/`，由 `runtime/cft/manifest.json` 单一声明；不扫描本机 Chrome，无 `STEALTH_BROWSER` / `STEALTH_CHROME_PATH` 内核分支；
-   - 仅单个超过 GitHub 100MB 限制的 `Google Chrome for Testing Framework`（244.6 MiB，已 adhoc 重签封印）被 `.gitignore` 并以 `.gz`（~109 MiB）托管在本仓库 GitHub Release：`npm install`（`postinstall`）、`git pull`（`.githooks`）、`npm run doctor` 以及首次启动浏览器均会按 `manifest.json` 自动拉取并校验 SHA-256 到精确路径；
-   - macOS 离屏虚拟屏助手 `./runtime/bin/vdisplay`（基于 `CGVirtualDisplay`，53KB）**预编译**随包内置，实现**真正有头、硬件 GPU / Retina / P3、不抢焦点也不弹出到主屏**的后台运行模式，不依赖本机 Xcode / clang。
-2. **极轻零依赖 CLI → Unix Socket → 懒启动自动休眠 Daemon**：
-   - `bin/cli.mjs`（`stealth-browser` / `sb`）仅依赖 Node 内置模块，毫秒级启动；
-   - 通过 Unix Socket（`./runtime/daemon.sock`）通信，首次浏览器命令时懒启动 Daemon；
-   - 默认闲置 **10 分钟** 自动关闭浏览器（CDP `Browser.close`）、销毁虚拟屏并退出 Daemon，**归 0 RAM**。
-3. **`patchright-core` + 极简 CDP 缺口补齐**：
-   - 95% 的 Agent / 开发交互由 `patchright-core` 完成（Playwright 兼容 API，与 `playwright-core@1.65.2` 锁定同一 CfT revision 1255，但已修补页面主框架的 `Runtime.enable` 泄露，避免被 `rebrowser-bot-detector` / `deviceandbrowserinfo` 的 CDP-console 检测命中）；
-   - CDP 仅补底层缺口：`Target.createTarget({ background: true })` 后台建标签不抢焦点、`Browser.close` 优雅落盘退出、以及浏览器级 `Emulation.setUserAgentOverride` 将 CfT 在主文档 / OOPIF / 弹窗 / DedicatedWorker / SharedWorker / ServiceWorker 全链路对外标识对齐为正常 `Google Chrome`。
+- **Agent-First CLI for Daily Web Work**
+  Zero-dependency CLI (`bin/cli.mjs`) designed for shell-driven agents and scripts: navigate pages, extract compact structured `snapshot`s (headings, interactive selectors, visible text), click, fill/type forms, press keys, run JS, manage background tabs, inspect cookies, and capture screenshots with persistent sessions.
+- **True Headed Mode on an Offscreen Virtual Display**
+  On macOS, a prebuilt `CGVirtualDisplay` helper (`./runtime/bin/vdisplay`, 53 KB) attaches an invisible offscreen monitor (`1440x900@2x`). Chrome runs in **real headed mode** — hardware Metal GPU, Retina DPR=2, Display P3, genuine window chrome (`inner < outer`), and Widevine CDM — with **zero popups on your main screen and zero focus stealing**, avoiding headless-browser artifacts and reducing false-positive bot flags on routine sites.
+- **Low-Leakage Driver + Full-Chain Fingerprint Alignment**
+  Driven by `patchright-core` (Playwright-compatible API with the main-frame `Runtime.enable` leak patched out), combined with minimal CDP gap-fills:
+  - Browser-level `Emulation.setUserAgentOverride` aligns User-Agent and Client Hints (`Google Chrome` + Chromium GREASE brands, `formFactors: ["Desktop"]`, host `platformVersion`/arch) consistently across **pages, OOPIFs, popups, DedicatedWorkers, SharedWorkers, and ServiceWorkers**.
+  - Host-faithful Chrome defaults and natural window geometry.
+  - Background tab creation via CDP `Target.createTarget({ background: true })` and graceful teardown via `Browser.close`.
+- **Lazy-Start, Auto-Sleep Daemon (0 RAM Idle)**
+  The CLI talks to a lightweight background daemon over a Unix Domain Socket (`./runtime/daemon.sock`). It starts lazily on the first browser command and automatically closes Chrome, destroys the virtual display, and exits back to **0 RAM** after 10 minutes of inactivity.
+- **Self-Contained Single-Kernel Runtime**
+  Ships a locked Chrome for Testing `159.0.8154.6` (Playwright rev `1255`) declared in [`runtime/cft/manifest.json`](./runtime/cft/manifest.json) — no host Chrome scanning and no Xcode/clang compilation required. Only the single >100 MB `Google Chrome for Testing Framework` binary (244.6 MiB, adhoc sealed for `codesign --verify --deep --strict`) is `.gitignore`d and hosted as a gzipped GitHub Release asset (~113 MiB), automatically downloaded and SHA-256 verified to its exact path on `npm install`, `git pull` (via `.githooks`), `npm run doctor`, or first launch.
 
-## 安装
+---
 
-需要 Node.js >= 20。`npm install` 会安装 `patchright-core`、自动从本仓库 GitHub Release 拉取并校验 `Google Chrome for Testing Framework` 到精确路径，同时启用本地 `.githooks`（确保后续 `git pull` / `git checkout` / `git rebase` 自动同步最新 Release 资产）：
+## Installation
+
+Requires **Node.js >= 20** (macOS Apple Silicon `darwin/arm64` for the bundled CfT + `CGVirtualDisplay` virtual-display mode).
 
 ```sh
+git clone https://github.com/nyaaorick/stealth-browser.git
+cd stealth-browser
 npm install
 npm run doctor
 ```
 
-如需手动同步或强制校验 Release 资产：
+`npm install` installs `patchright-core`, automatically downloads and SHA-256 verifies the release-hosted `Google Chrome for Testing Framework` into its exact `.app` bundle path, and configures local `.githooks` so future `git pull` / `git checkout` / `git rebase` operations stay in sync automatically.
+
+---
+
+## CLI Usage
 
 ```sh
-npm run fetch-cft
-```
-
-升级内核时替换 `./runtime/cft/`、更新 `runtime/cft/manifest.json`，然后依次重签并发布新 Release 资产：
-
-```sh
-npm run resign
-npm run cft:release
-```
-
-如需重新编译 `vdisplay`（仅改了 `native/vdisplay.m` 才需要）：
-
-```sh
-clang -fobjc-arc -O2 -Wall -framework Foundation -framework CoreGraphics native/vdisplay.m -o runtime/bin/vdisplay
-```
-
-## CLI 使用方式
-
-```sh
-# 诊断包内 CfT、codesign 封印、vdisplay、patchright-core 与 Daemon 状态（不启动浏览器）
+# Diagnose bundled CfT, release asset SHA-256, codesign --strict seal, vdisplay, and daemon (no browser launch)
 node bin/cli.mjs doctor
 
-# 浏览器内指纹与反爬检测回归（默认虚拟屏有头；--local 跳过远程检测站）
-node bin/cli.mjs doctor --fingerprint
+# Run the in-browser fingerprint & bot-detection regression suite (virtual-display headed by default)
+node bin/cli.mjs doctor --fingerprint          # full suite (36 checks; unreachable remote sites are skipped)
+node bin/cli.mjs doctor --fingerprint --local  # local + httpbin checks only (23 checks)
 
-# 升级 ./runtime/cft/ 后必须执行一次：重新 adhoc 签名，使 codesign --deep --strict 通过
-npm run resign
-
-# 查看状态（不触发懒启动）
+# Check daemon/browser status without triggering lazy-start
 node bin/cli.mjs status
 
-# 打开网页（首次执行自动懒启动 Daemon + 虚拟屏 + CfT）
-node bin/cli.mjs open https://example.com
-node bin/cli.mjs snapshot
-node bin/cli.mjs text h1
+# Navigate and inspect (first command lazily boots daemon + offscreen virtual display + CfT)
+node bin/cli.mjs open https://news.ycombinator.com
+node bin/cli.mjs snapshot --max-chars 1500
+node bin/cli.mjs text "h1"
+node bin/cli.mjs html "main"
 
-# 后台新建标签页（CDP Target.createTarget background:true，不抢焦点）
-node bin/cli.mjs new-tab https://httpbin.org/headers
+# Open a background tab without stealing focus
+node bin/cli.mjs new-tab https://example.com
 node bin/cli.mjs tabs
+node bin/cli.mjs switch 0
+node bin/cli.mjs close-tab 1
 
-# 交互与截图
+# Interact, evaluate JS, inspect cookies, and take screenshots
 node bin/cli.mjs click "a"
+node bin/cli.mjs fill "input[name='q']" "hello world"
+node bin/cli.mjs type "textarea" "agent input"
+node bin/cli.mjs press Enter
+node bin/cli.mjs wait 500
 node bin/cli.mjs eval "navigator.userAgentData.brands"
-node bin/cli.mjs screenshot ./out.png
+node bin/cli.mjs cookies
+node bin/cli.mjs screenshot ./page.png --full
 
-# 立即关闭浏览器 + 销毁虚拟屏 + 退出 Daemon（归 0 RAM）
+# Gracefully close Chrome (CDP Browser.close), tear down virtual display, and exit daemon (0 RAM)
 node bin/cli.mjs stop
 ```
 
-常用环境变量：
-- `SB_IDLE_TIMEOUT_MS`：自定义空闲休眠时间（默认 `600000` 即 10 分钟）
-- `SB_SOCKET`：自定义 Unix Socket 路径（默认 `./runtime/daemon.sock`）
-- `SB_PROFILE`：自定义持久 Profile 目录（默认 `./runtime/profile`）
+Pass `--json` to any command for machine-readable output. You can also expose `sb` / `stealth-browser` globally with `npm link`.
 
-## 库 API 调用
+### Environment Variables
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `SB_IDLE_TIMEOUT_MS` | `600000` (10 min) | Idle timeout before auto-closing browser, virtual display, and daemon |
+| `SB_SOCKET` | `./runtime/daemon.sock` | Custom Unix Domain Socket path |
+| `SB_PROFILE` | `./runtime/profile` | Persistent Chrome user-data directory |
+| `SB_SKIP_DOWNLOAD` | unset | Set to `1` to skip automatic GitHub Release asset download during `postinstall` |
+
+---
+
+## Node.js API
 
 ```js
-import { launch, browserInfo, createBackgroundTab, closeBrowserGracefully } from 'stealth-browser';
+import {
+  launch,
+  browserInfo,
+  createBackgroundTab,
+  closeBrowserGracefully,
+} from './index.mjs';
 
+// Automatically ensures the release-hosted CfT Framework is synced, then launches
+// headed Chrome on the offscreen macOS CGVirtualDisplay (zero focus steal).
+const ctx = await launch('./runtime/profile');
 console.log(browserInfo());
 
-// 默认使用 ./runtime/cft/，macOS 下默认自动启用 ./runtime/bin/vdisplay 后台有头模式
-const ctx = await launch('./runtime/profile');
 const bgTab = await createBackgroundTab(ctx, 'https://example.com/');
 console.log(await bgTab.title());
-await closeBrowserGracefully(ctx); // 发送 CDP Browser.close 并自动销毁虚拟屏
+
+// Sends CDP Browser.close and tears down the virtual display (0 RAM).
+await closeBrowserGracefully(ctx);
 ```
+
+---
+
+## Maintenance & Kernel Upgrades
+
+- **Sync or re-verify the release-hosted Framework binary manually:**
+  ```sh
+  npm run fetch-cft
+  ```
+- **Upgrade bundled Chrome for Testing:**
+  1. Replace `./runtime/cft/` with the new build and update `./runtime/cft/manifest.json`.
+  2. Re-sign the bundle adhoc so `codesign --verify --deep --strict` passes:
+     ```sh
+     npm run resign
+     ```
+  3. Compress and publish the signed Framework binary to GitHub Releases and refresh `manifest.json` metadata:
+     ```sh
+     npm run cft:release
+     ```
+- **Rebuild the macOS virtual-display helper** (only needed if you edit [`native/vdisplay.m`](./native/vdisplay.m)):
+  ```sh
+  clang -fobjc-arc -O2 -Wall -framework Foundation -framework CoreGraphics native/vdisplay.m -o runtime/bin/vdisplay
+  ```
+
+---
 
 ## License
 
