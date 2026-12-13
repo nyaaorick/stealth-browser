@@ -6,6 +6,8 @@ data/
 # >100MB CfT Framework binary (hosted in GitHub Releases, auto-fetched via manifest.json) stay ignored
 runtime/profile/
 runtime/profile-*/
+runtime/profiles/
+runtime/active-profile
 runtime/*.log
 runtime/*.sock
 runtime/*.pid

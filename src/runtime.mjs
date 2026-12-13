@@ -23,6 +23,13 @@ export const DAEMON_PID = process.env.SB_PID_FILE
   ? path.resolve(process.env.SB_PID_FILE)
   : path.join(RUNTIME_DIR, 'daemon.pid');
 export const DAEMON_LOG = path.join(RUNTIME_DIR, 'daemon.log');
+export const PROFILES_DIR = process.env.SB_PROFILES_DIR
+  ? path.resolve(process.env.SB_PROFILES_DIR)
+  : path.join(RUNTIME_DIR, 'profiles');
+export const ACTIVE_PROFILE_FILE = process.env.SB_ACTIVE_PROFILE_FILE
+  ? path.resolve(process.env.SB_ACTIVE_PROFILE_FILE)
+  : path.join(RUNTIME_DIR, 'active-profile');
+export const LEGACY_PROFILE_DIR = path.join(RUNTIME_DIR, 'profile');
 
 export function isExecutable(filePath) {
   if (!filePath) return false;

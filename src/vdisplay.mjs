@@ -1,6 +1,6 @@
 // src/vdisplay.mjs — Manage the macOS offscreen virtual display helper (./runtime/bin/vdisplay).
 
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { VDISPLAY_BIN, hasVdisplayBinary } from './runtime.mjs';
 
 const START_TIMEOUT_MS = 10000;
@@ -23,18 +23,26 @@ export function startVirtualDisplay(opts = {}) {
   const height = Number.isInteger(opts.height) && opts.height > 0 ? opts.height : 900;
   const scale = Number.isInteger(opts.scale) && opts.scale >= 1 && opts.scale <= 2 ? opts.scale : 2;
   const refresh = Number.isInteger(opts.refresh) && opts.refresh > 0 ? opts.refresh : 60;
+  const serial = Number.isInteger(opts.serial) && opts.serial > 0 && opts.serial <= 0xffffffff
+    ? opts.serial
+    : null;
   const name = typeof opts.name === 'string' && opts.name.trim() ? opts.name.trim() : 'Stealth Virtual Display';
+
+  const args = [
+    '--width', String(width),
+    '--height', String(height),
+    '--scale', String(scale),
+    '--refresh', String(refresh),
+    '--name', name,
+  ];
+  if (serial !== null) {
+    args.push('--serial', String(serial));
+  }
 
   return new Promise((resolve, reject) => {
     const child = spawn(
       VDISPLAY_BIN,
-      [
-        '--width', String(width),
-        '--height', String(height),
-        '--scale', String(scale),
-        '--refresh', String(refresh),
-        '--name', name,
-      ],
+      args,
       { stdio: ['pipe', 'pipe', 'pipe'] },
     );
 
@@ -91,6 +99,7 @@ export function startVirtualDisplay(opts = {}) {
           width: info.width,
           height: info.height,
           scale: info.scale,
+          serial: info.serial ?? serial ?? 1,
           pid: child.pid,
           stop,
         });
@@ -118,4 +127,31 @@ export function startVirtualDisplay(opts = {}) {
       reject(new Error(`vdisplay exited early (code=${code}, signal=${signal})${stderrBuf ? `: ${stderrBuf.trim()}` : ''}`));
     });
   });
+}
+
+/**
+ * Bring a specific macOS application process to the foreground via ./runtime/bin/vdisplay
+ * (AppKit NSRunningApplication, requiring zero Accessibility permissions).
+ * Returns true if the process was found and activated, false otherwise.
+ */
+export function activatePid(pid) {
+  if (process.platform !== 'darwin' || !hasVdisplayBinary()) return false;
+  const numericPid = typeof pid === 'string' && /^\d+$/.test(pid.trim())
+    ? Number.parseInt(pid.trim(), 10)
+    : pid;
+  if (typeof numericPid !== 'number' || !Number.isSafeInteger(numericPid) || numericPid <= 0 || numericPid > 0x7fffffff) {
+    return false;
+  }
+  try {
+    const out = execFileSync(VDISPLAY_BIN, ['--activate-pid', String(numericPid)], {
+      encoding: 'utf8',
+      timeout: 3000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    if (!out) return false;
+    const parsed = JSON.parse(out);
+    return Boolean(parsed?.ok && parsed?.activated);
+  } catch {
+    return false;
+  }
 }

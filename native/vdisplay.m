@@ -1,14 +1,22 @@
-// vdisplay.m — Lightweight macOS offscreen virtual display helper using CGVirtualDisplay.
-// Compiles to a tiny (~50KB) native binary with zero external dependencies:
-//   clang -fobjc-arc -O2 -Wall -framework Foundation -framework CoreGraphics native/vdisplay.m -o runtime/bin/vdisplay
+// vdisplay.m — Lightweight macOS offscreen virtual display helper using CGVirtualDisplay
+// and one-shot process activation helper via AppKit NSRunningApplication.
+// Compiles to a tiny (~55KB) native binary with zero external dependencies:
+//   clang -fobjc-arc -O2 -Wall -framework Foundation -framework CoreGraphics -framework AppKit native/vdisplay.m -o runtime/bin/vdisplay
 //
 // Prints a single JSON line with display geometry to stdout once ready:
-//   {"ok":true,"displayId":2,"x":1470,"y":0,"width":1440,"height":900,"scale":2}
+//   {"ok":true,"displayId":2,"x":1470,"y":0,"width":1440,"height":900,"scale":2,"serial":1}
 // Keeps the virtual display alive until SIGTERM/SIGINT or stdin EOF, then destroys it cleanly.
+//
+// One-shot utility flags:
+//   --probe                Check CGVirtualDisplay availability and exit.
+//   --activate-pid <pid>   Bring a running macOS app process to the foreground and exit.
 
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <AppKit/NSRunningApplication.h>
 #import <objc/runtime.h>
+#import <errno.h>
+#import <limits.h>
 #import <signal.h>
 #import <stdio.h>
 #import <stdlib.h>
@@ -57,12 +65,23 @@ static void requestExit(int code) {
     _exit(code);
 }
 
-static unsigned int parseUintArg(const char *s, unsigned int fallback) {
-    if (!s || !*s) return fallback;
+static unsigned int parseUintRange(const char *s, unsigned int minVal, unsigned int maxVal, unsigned int fallback) {
+    if (!s || !*s || s[0] == '-' || s[0] == '+' || s[0] == ' ' || s[0] == '\t') return fallback;
+    errno = 0;
     char *end = NULL;
     unsigned long v = strtoul(s, &end, 10);
-    if (!end || *end != '\0' || v == 0 || v > 16384) return fallback;
+    if (errno != 0 || !end || *end != '\0' || v < minVal || v > maxVal) return fallback;
     return (unsigned int)v;
+}
+
+static BOOL parsePositivePid(const char *s, pid_t *outPid) {
+    if (!s || !*s || s[0] == '-' || s[0] == '+' || s[0] == ' ' || s[0] == '\t') return NO;
+    errno = 0;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (errno != 0 || !end || *end != '\0' || v <= 0 || v > INT_MAX) return NO;
+    if (outPid) *outPid = (pid_t)v;
+    return YES;
 }
 
 int main(int argc, const char *argv[]) {
@@ -71,21 +90,24 @@ int main(int argc, const char *argv[]) {
         unsigned int logicalHeight = 900;
         unsigned int scale = 2;
         unsigned int refreshRate = 60;
+        unsigned int serialNum = 0x0001;
         NSString *name = @"Stealth Virtual Display";
         BOOL holdStdin = YES;
 
         for (int i = 1; i < argc; i++) {
             if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
-                logicalWidth = parseUintArg(argv[++i], logicalWidth);
+                logicalWidth = parseUintRange(argv[++i], 1, 16384, logicalWidth);
             } else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
-                logicalHeight = parseUintArg(argv[++i], logicalHeight);
+                logicalHeight = parseUintRange(argv[++i], 1, 16384, logicalHeight);
             } else if (strcmp(argv[i], "--scale") == 0 && i + 1 < argc) {
-                scale = parseUintArg(argv[++i], scale);
-                if (scale > 2) scale = 2;
+                scale = parseUintRange(argv[++i], 1, 2, scale);
             } else if (strcmp(argv[i], "--refresh") == 0 && i + 1 < argc) {
-                refreshRate = parseUintArg(argv[++i], refreshRate);
+                refreshRate = parseUintRange(argv[++i], 1, 1000, refreshRate);
+            } else if (strcmp(argv[i], "--serial") == 0 && i + 1 < argc) {
+                serialNum = parseUintRange(argv[++i], 1, UINT_MAX, serialNum);
             } else if (strcmp(argv[i], "--name") == 0 && i + 1 < argc) {
-                name = [NSString stringWithUTF8String:argv[++i]];
+                NSString *parsedName = [NSString stringWithUTF8String:argv[++i]];
+                if (parsedName && parsedName.length > 0) name = parsedName;
             } else if (strcmp(argv[i], "--no-stdin-eof") == 0) {
                 holdStdin = NO;
             } else if (strcmp(argv[i], "--probe") == 0) {
@@ -93,6 +115,30 @@ int main(int argc, const char *argv[]) {
                 printf("{\"ok\":%s,\"available\":%s}\n", avail ? "true" : "false", avail ? "true" : "false");
                 fflush(stdout);
                 return avail ? 0 : 1;
+            } else if (strcmp(argv[i], "--activate-pid") == 0) {
+                pid_t targetPid = 0;
+                if (i + 1 >= argc || !parsePositivePid(argv[++i], &targetPid)) {
+                    printf("{\"ok\":true,\"pid\":0,\"activated\":false}\n");
+                    fflush(stdout);
+                    return 1;
+                }
+                NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:targetPid];
+                BOOL activated = NO;
+                if (app && !app.terminated) {
+                    if (app.hidden) {
+                        [app unhide];
+                    }
+                    NSApplicationActivationOptions opts = NSApplicationActivateAllWindows;
+                    if (@available(macOS 14.0, *)) {
+                        // NSApplicationActivateIgnoringOtherApps is deprecated in macOS 14+.
+                    } else {
+                        opts |= (NSApplicationActivationOptions)(1u << 1);
+                    }
+                    activated = [app activateWithOptions:opts];
+                }
+                printf("{\"ok\":true,\"pid\":%d,\"activated\":%s}\n", (int)targetPid, activated ? "true" : "false");
+                fflush(stdout);
+                return activated ? 0 : 1;
             }
         }
 
@@ -114,7 +160,7 @@ int main(int argc, const char *argv[]) {
         desc.sizeInMillimeters = CGSizeMake(518.0, 324.0);
         desc.productID = 0x1234;
         desc.vendorID = 0x3456;
-        desc.serialNum = 0x0001;
+        desc.serialNum = serialNum;
         desc.terminationHandler = ^(id disp, id err) {
             (void)disp;
             (void)err;
@@ -176,13 +222,14 @@ int main(int argc, const char *argv[]) {
         }
 
         printf(
-            "{\"ok\":true,\"displayId\":%u,\"x\":%.0f,\"y\":%.0f,\"width\":%.0f,\"height\":%.0f,\"scale\":%u}\n",
+            "{\"ok\":true,\"displayId\":%u,\"x\":%.0f,\"y\":%.0f,\"width\":%.0f,\"height\":%.0f,\"scale\":%u,\"serial\":%u}\n",
             (unsigned int)display.displayID,
             bounds.origin.x,
             bounds.origin.y,
             bounds.size.width > 0 ? bounds.size.width : (double)logicalWidth,
             bounds.size.height > 0 ? bounds.size.height : (double)logicalHeight,
-            scale
+            scale,
+            serialNum
         );
         fflush(stdout);
 

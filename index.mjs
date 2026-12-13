@@ -14,11 +14,14 @@
 //     Runtime.enable leak patched out, so CDP-console detectors stay green):
 //       - createBackgroundTab(ctx, url)  -> Target.createTarget({ url, background: true })
 //       - closeBrowserGracefully(ctx)    -> Browser.close + virtual display teardown (0 RAM)
+//       - showBrowserWindow(ctx, opts)   -> Browser.setWindowBounds to main screen + AppKit activate
+//       - hideBrowserWindow(ctx)         -> Browser.setWindowBounds back to offscreen virtual display
 
 import { chromium } from 'patchright-core';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 import {
   RUNTIME_DIR,
   CFT_DIR,
@@ -27,7 +30,7 @@ import {
   hasVdisplayBinary,
 } from './src/runtime.mjs';
 import { ensureExternalAssets } from './src/cft-assets.mjs';
-import { startVirtualDisplay } from './src/vdisplay.mjs';
+import { startVirtualDisplay, activatePid } from './src/vdisplay.mjs';
 
 const COMMA_MERGED_SWITCHES = new Set([
   '--disable-blink-features',
@@ -208,6 +211,15 @@ function buildUserAgentMetadata(major, full) {
 
 function isPlainObject(val) {
   return val !== null && typeof val === 'object' && !Array.isArray(val);
+}
+
+function resolveBoundInt(val, fallback, { positive = false } = {}) {
+  if (val === undefined || val === null || val === '') return fallback;
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  const rounded = Math.round(n);
+  if (positive && rounded <= 0) return fallback;
+  return rounded;
 }
 
 function parseWindowSize(windowSize) {
@@ -622,6 +634,44 @@ export async function closeBrowserGracefully(ctx) {
 }
 
 /**
+ * Read the Chrome browser process PID from Chromium's `SingletonLock` symlink
+ * inside `userDataDir` (e.g. "<hostname>-<pid>"). Returns a positive integer or null.
+ */
+export function readChromeBrowserPid(userDataDir) {
+  if (typeof userDataDir !== 'string' || !userDataDir.trim()) return null;
+  try {
+    const linkTarget = fs.readlinkSync(path.join(userDataDir, 'SingletonLock'));
+    const match = linkTarget.match(/-(\d+)$/);
+    if (!match) return null;
+    const pid = Number.parseInt(match[1], 10);
+    return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * CDP gap-fill: move the real Chrome window from its offscreen macOS virtual display onto the
+ * main screen and activate the Chrome process for manual interaction (e.g. password / 2FA input).
+ */
+export async function showBrowserWindow(ctx, opts = {}) {
+  if (!ctx?.__stealth?.vdisplay || typeof ctx.__stealth.showWindow !== 'function') {
+    throw new Error('Cannot show browser window: browser was not launched in virtual-display mode.');
+  }
+  return ctx.__stealth.showWindow(opts);
+}
+
+/**
+ * CDP gap-fill: move the Chrome window back onto its offscreen macOS virtual display.
+ */
+export async function hideBrowserWindow(ctx) {
+  if (!ctx?.__stealth?.vdisplay || typeof ctx.__stealth.hideWindow !== 'function') {
+    throw new Error('Cannot hide browser window: browser was not launched in virtual-display mode.');
+  }
+  return ctx.__stealth.hideWindow();
+}
+
+/**
  * Launch the bundled ./runtime/cft/ Chrome for Testing persistent context.
  *
  * @param {string} userDataDir                 Profile directory ("" for temporary profile).
@@ -630,6 +680,8 @@ export async function closeBrowserGracefully(ctx) {
  * @param {boolean} [opts.visible=false]       Show headed window on main desktop (skips virtual display).
  * @param {boolean} [opts.virtualDisplay]      Defaults to true on macOS when headed & !visible.
  * @param {string|{width:number,height:number}|null|false} [opts.windowSize]
+ * @param {string} [opts.vdisplayName]         Optional virtual display label (macOS).
+ * @param {number} [opts.vdisplaySerial]       Optional 32-bit uint virtual display serial (macOS).
  * @param {boolean} [opts.chromeRuntimeShim=false]
  * @param {string[]} [opts.args=[]]
  * @param {object} [opts.contextOptions={}]
@@ -647,6 +699,8 @@ export async function launch(userDataDir, opts = {}) {
     visible = false,
     virtualDisplay,
     windowSize,
+    vdisplayName,
+    vdisplaySerial,
     chromeRuntimeShim = false,
     args = [],
     contextOptions = {},
@@ -654,6 +708,16 @@ export async function launch(userDataDir, opts = {}) {
 
   if (!isPlainObject(contextOptions)) throw new TypeError('opts.contextOptions must be a plain object');
   if (typeof chromeRuntimeShim !== 'boolean') throw new TypeError('opts.chromeRuntimeShim must be a boolean');
+  if (vdisplayName !== undefined && vdisplayName !== null && typeof vdisplayName !== 'string') {
+    throw new TypeError('opts.vdisplayName must be a string');
+  }
+  if (
+    vdisplaySerial !== undefined
+    && vdisplaySerial !== null
+    && (!Number.isInteger(vdisplaySerial) || vdisplaySerial <= 0 || vdisplaySerial > 0xffffffff)
+  ) {
+    throw new RangeError('opts.vdisplaySerial must be a positive 32-bit unsigned integer');
+  }
   if (!Array.isArray(args) || !args.every((a) => typeof a === 'string')) {
     throw new TypeError('opts.args must be a string[]');
   }
@@ -705,6 +769,8 @@ export async function launch(userDataDir, opts = {}) {
       width: parsedWindow?.width || DEFAULT_WINDOW_WIDTH,
       height: parsedWindow?.height || DEFAULT_WINDOW_HEIGHT,
       scale: 2,
+      ...(vdisplayName ? { name: vdisplayName } : {}),
+      ...(vdisplaySerial ? { serial: vdisplaySerial } : {}),
     });
   }
 
@@ -815,11 +881,113 @@ export async function launch(userDataDir, opts = {}) {
       }
     });
 
+    const getLivePageForWindow = async (preferredPage) => {
+      if (preferredPage && typeof preferredPage.isClosed === 'function' && !preferredPage.isClosed()) {
+        return preferredPage;
+      }
+      const live = ctx.pages().filter((p) => !p.isClosed());
+      if (live.length > 0) return live[0];
+      return bridge.createBackgroundTab('about:blank');
+    };
+
+    const moveWindowToBounds = async ({ left, top, width, height }, preferredPage = null) => {
+      const page = await getLivePageForWindow(preferredPage);
+      const pageCdp = await ctx.newCDPSession(page);
+      let windowId;
+      try {
+        ({ windowId } = await pageCdp.send('Browser.getWindowForTarget'));
+      } finally {
+        await pageCdp.detach().catch(() => {});
+      }
+
+      const { bounds: currentBounds } = await bridge.bcdp.send('Browser.getWindowBounds', { windowId });
+      if (currentBounds?.windowState && currentBounds.windowState !== 'normal') {
+        await bridge.bcdp.send('Browser.setWindowBounds', {
+          windowId,
+          bounds: { windowState: 'normal' },
+        });
+      }
+
+      await bridge.bcdp.send('Browser.setWindowBounds', {
+        windowId,
+        bounds: {
+          left: Math.round(left),
+          top: Math.round(top),
+          width: Math.round(width),
+          height: Math.round(height),
+        },
+      });
+
+      const { bounds: verifiedBounds } = await bridge.bcdp.send('Browser.getWindowBounds', { windowId });
+      return { windowId, verifiedBounds, page };
+    };
+
+    const showWindow = async (showOpts = {}) => {
+      if (!isPlainObject(showOpts)) {
+        throw new TypeError('showWindow opts must be a plain object');
+      }
+      const vd = ctx.__stealth?.vdisplay;
+      if (!vd || !vdisplayHandle) {
+        throw new Error(
+          `Cannot show browser window in "${ctx.__stealth?.mode || 'unknown'}" mode; virtual-display mode is required.`,
+        );
+      }
+
+      const left = resolveBoundInt(showOpts.left, 80);
+      const top = resolveBoundInt(showOpts.top, 60);
+      const width = resolveBoundInt(showOpts.width, Math.min(vd.width, 1280), { positive: true });
+      const height = resolveBoundInt(showOpts.height, Math.min(vd.height, 820), { positive: true });
+
+      const { windowId, verifiedBounds, page } = await moveWindowToBounds(
+        { left, top, width, height },
+        showOpts.page || null,
+      );
+      await page.bringToFront().catch(() => {});
+      const chromePid = readChromeBrowserPid(userDataDir);
+      const activated = chromePid ? activatePid(chromePid) : false;
+
+      ctx.__stealth.windowVisible = true;
+      ctx.__stealth.mode = 'virtual-display (visible)';
+
+      return {
+        visible: true,
+        windowId,
+        bounds: verifiedBounds,
+        activated,
+      };
+    };
+
+    const hideWindow = async () => {
+      const vd = ctx.__stealth?.vdisplay;
+      if (!vd || !vdisplayHandle) {
+        throw new Error(
+          `Cannot hide browser window in "${ctx.__stealth?.mode || 'unknown'}" mode; virtual-display mode is required.`,
+        );
+      }
+
+      const { windowId, verifiedBounds } = await moveWindowToBounds({
+        left: vd.x,
+        top: vd.y,
+        width: vd.width,
+        height: vd.height,
+      });
+
+      ctx.__stealth.windowVisible = false;
+      ctx.__stealth.mode = 'virtual-display';
+
+      return {
+        visible: false,
+        windowId,
+        bounds: verifiedBounds,
+      };
+    };
+
     ctx.__stealth = {
       binary: cft.binary,
       revision: cft.revision,
       version: v.full,
       mode: effectiveHeadless ? 'headless' : (vdisplayHandle ? 'virtual-display' : 'visible'),
+      windowVisible: false,
       vdisplay: vdisplayHandle
         ? {
             displayId: vdisplayHandle.displayId,
@@ -828,11 +996,14 @@ export async function launch(userDataDir, opts = {}) {
             width: vdisplayHandle.width,
             height: vdisplayHandle.height,
             scale: vdisplayHandle.scale,
+            serial: vdisplayHandle.serial,
             pid: vdisplayHandle.pid,
           }
         : null,
       createBackgroundTab: bridge.createBackgroundTab,
       closeGracefully,
+      showWindow,
+      hideWindow,
     };
 
     return ctx;

@@ -1,50 +1,77 @@
 #!/usr/bin/env node
 // bin/cli.mjs — Ultra-light zero-dependency CLI client for stealth-browser.
-// Talks to the lazy auto-sleep daemon over Unix Domain Socket (./runtime/daemon.sock).
+// Talks to per-profile lazy auto-sleep daemons over Unix Domain Sockets.
 
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import { verifySignature, describeSignature, findAppBundle } from '../src/codesign.mjs';
 import { ensureExternalAssets, inspectExternalAssets, installGitHooks } from '../src/cft-assets.mjs';
+import {
+  PKG_ROOT,
+  CFT_MANIFEST_PATH,
+  VDISPLAY_BIN,
+  DAEMON_SOCK,
+  PROFILES_DIR,
+  isExecutable,
+} from '../src/runtime.mjs';
+import {
+  DEFAULT_PROFILE_NAME,
+  validateProfileName,
+  getActiveProfileName,
+  setActiveProfileName,
+  resolveProfilePaths,
+  ensureDefaultProfile,
+  profileExists,
+  getProfile,
+  createProfile,
+  updateProfile,
+  listProfiles,
+  cloneProfile,
+  deleteProfile,
+} from '../src/profiles.mjs';
+import { runWatch } from '../src/watch.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PKG_ROOT = path.resolve(__dirname, '..');
-const RUNTIME_DIR = path.join(PKG_ROOT, 'runtime');
-const CFT_DIR = path.join(RUNTIME_DIR, 'cft');
-const CFT_MANIFEST = path.join(CFT_DIR, 'manifest.json');
-const VDISPLAY_BIN = path.join(RUNTIME_DIR, 'bin', 'vdisplay');
 const DAEMON_ENTRY = path.join(PKG_ROOT, 'src', 'daemon.mjs');
-const DAEMON_SOCK = process.env.SB_SOCKET ? path.resolve(process.env.SB_SOCKET) : path.join(RUNTIME_DIR, 'daemon.sock');
-const DAEMON_PID = process.env.SB_PID_FILE ? path.resolve(process.env.SB_PID_FILE) : path.join(RUNTIME_DIR, 'daemon.pid');
-const DAEMON_LOG = path.join(RUNTIME_DIR, 'daemon.log');
-
-function isExec(p) {
-  try {
-    if (!fs.statSync(p).isFile()) return false;
-    fs.accessSync(p, process.platform === 'win32' ? fs.constants.F_OK : fs.constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 function printHelp() {
-  console.log(`stealth-browser (sb) — isolated bundled CfT CLI with virtual-display & auto-sleep daemon
+  console.log(`stealth-browser (sb) — isolated bundled CfT CLI with multi-profile, live viewer & auto-sleep daemon
 
 Usage:
-  sb <command> [args] [--json]
+  sb [-p <profile>] <command> [args] [--json]
+
+Global Options:
+  -p, --profile <name>          Target a specific profile for this command (default: active profile)
+  --json                        Output machine-readable JSON
+  -h, --help                    Show this help message
+
+Profiles (L1 isolated cookies/logins + L2 proxy/timezone/locale/windowSize):
+  profile list                  List all profiles, active marker, live daemon status, and L2 settings
+  profile create <name> [--proxy <url>] [--tz <iana>] [--locale <tag>] [--window-size <WxH>] [--notes <text>] [--use]
+                                Create a new isolated profile (pass --use to make it active)
+  profile update <name> [--proxy <url|none>] [--tz <iana|none>] [--locale <tag|none>] [--window-size <WxH|none>] [--notes <text|none>]
+                                Update or clear ("none") L2 settings on an existing profile
+  profile use <name>            Set the sticky default profile
+  profile clone <src> <dst>     Clone a stopped profile (L2 config + Chromium user-data) to a new name
+  profile rm <name> [--force]   Stop daemon if running and delete profile (--force resets "default")
 
 Lifecycle & Diagnostics:
-  doctor [--no-fetch]           Sync release CfT framework (unless --no-fetch) & verify CfT, codesign, vdisplay, daemon
+  doctor [--no-fetch]           Sync release CfT framework (unless --no-fetch) & verify CfT, codesign, vdisplay, profiles, daemon
   doctor --fingerprint [--headless] [--local]
                                 Run in-browser fingerprint & bot-detection regression (vdisplay mode by default;
                                 --local skips remote detector sites)
-  status                        Show daemon / browser / virtual-display status (never auto-starts)
-  start [--headless|--visible] [--idle-ms <ms>]   Start daemon + browser explicitly
-  stop                          Close browser (CDP Browser.close), destroy virtual display, exit daemon (0 RAM)
+  status                        Show daemon / browser / virtual-display status for target profile (never auto-starts)
+  start [--headless|--visible] [--idle-ms <ms>]
+                                Start daemon + browser explicitly
+  stop [--all]                  Close browser (CDP Browser.close), destroy virtual display, exit daemon (0 RAM)
+
+Live Preview & Human Takeover:
+  watch|view [--fps <n>] [--proto ansi|kitty]
+                                Attach a read-only live terminal preview of the offscreen browser (q / Esc / Ctrl+C to detach)
+  show [--left N] [--top N] [--width N] [--height N]
+                                Move the real Chrome window from offscreen virtual display onto the main screen for manual input
+  hide                          Move the Chrome window back onto the offscreen virtual display
 
 Tabs:
   tabs                          List open tabs
@@ -69,6 +96,26 @@ Interaction:
   press <key> [selector]        Press keyboard key
   wait <selector|ms>            Wait for selector visible or N milliseconds
   eval <js>                     Evaluate JS expression in active tab
+`);
+}
+
+function printProfileHelp() {
+  console.log(`Usage: sb profile <subcommand> [args] [--json]
+
+Subcommands:
+  list                                    List all profiles with active marker and live daemon status
+  create <name> [L2 flags] [--use]        Create a new isolated profile
+  update <name> [L2 flags]                Update L2 settings (pass "none" to clear a field)
+  use <name>                              Set the sticky active profile
+  clone <src> <dst>                       Clone a stopped profile to a new name
+  rm <name> [--force]                     Stop daemon if running and delete profile
+
+L2 Flags:
+  --proxy <url|none>                      HTTP/HTTPS/SOCKS5/SOCKS4 proxy URL
+  --tz, --timezone <iana|none>            IANA timezone (e.g. America/New_York, Asia/Tokyo)
+  --locale <bcp47|none>                   BCP-47 locale tag (e.g. en-US, ja-JP)
+  --window-size <WxH|none>                Window size (e.g. 1440x900, 1280x800)
+  --notes <text|none>                     Human-readable notes
 `);
 }
 
@@ -117,7 +164,7 @@ function sendRpc(socketPath, cmd, params = {}, timeoutMs = 60000) {
 }
 
 async function isDaemonAlive(socketPath) {
-  if (!fs.existsSync(socketPath)) return false;
+  if (!socketPath || !fs.existsSync(socketPath)) return false;
   try {
     await sendRpc(socketPath, 'ping', {}, 1500);
     return true;
@@ -126,12 +173,68 @@ async function isDaemonAlive(socketPath) {
   }
 }
 
-async function ensureDaemonRunning(socketPath, daemonFlags = []) {
+async function probeProfileDaemon(socketPath) {
+  if (!(await isDaemonAlive(socketPath))) {
+    return {
+      running: false,
+      browserRunning: false,
+      tabsCount: 0,
+      mode: 'sleeping',
+      windowVisible: false,
+      pid: null,
+    };
+  }
+  try {
+    const st = await sendRpc(socketPath, 'status', {}, 2000);
+    return {
+      running: true,
+      browserRunning: Boolean(st.browserRunning),
+      tabsCount: Number(st.tabsCount) || 0,
+      mode: st.browser?.mode || (st.browserRunning ? 'running' : 'sleeping'),
+      windowVisible: Boolean(st.windowVisible),
+      pid: st.pid ?? null,
+    };
+  } catch {
+    return {
+      running: false,
+      browserRunning: false,
+      tabsCount: 0,
+      mode: 'sleeping',
+      windowVisible: false,
+      pid: null,
+    };
+  }
+}
+
+async function stopDaemonAtSocket(socketPath) {
+  if (!(await isDaemonAlive(socketPath))) {
+    return { stopped: true, alreadyStopped: true, socket: socketPath };
+  }
+  const data = await sendRpc(socketPath, 'stop', {}, 15000);
+  // Wait briefly for socket unlink so daemon is fully down before returning.
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline && fs.existsSync(socketPath)) {
+    await new Promise((r) => setTimeout(r, 80));
+  }
+  return { ...data, stopped: true, socket: socketPath };
+}
+
+async function ensureDaemonRunning(profilePaths, daemonFlags = []) {
+  const { socketPath, pidPath, logPath, userDataDir, name } = profilePaths;
   if (await isDaemonAlive(socketPath)) return;
 
-  fs.mkdirSync(RUNTIME_DIR, { recursive: true });
-  const logFd = fs.openSync(DAEMON_LOG, 'a');
-  const args = [DAEMON_ENTRY, '--socket', socketPath, '--pid', DAEMON_PID, ...daemonFlags];
+  fs.mkdirSync(path.dirname(socketPath), { recursive: true });
+  fs.mkdirSync(path.dirname(pidPath), { recursive: true });
+  fs.mkdirSync(path.dirname(logPath), { recursive: true });
+  const logFd = fs.openSync(logPath, 'a');
+  const args = [
+    DAEMON_ENTRY,
+    '--profile-name', name,
+    '--socket', socketPath,
+    '--pid', pidPath,
+    '--profile', userDataDir,
+    ...daemonFlags,
+  ];
   const child = spawn(process.execPath, args, {
     detached: true,
     stdio: ['ignore', logFd, logFd],
@@ -147,12 +250,283 @@ async function ensureDaemonRunning(socketPath, daemonFlags = []) {
   }
   let tail = '';
   try {
-    tail = fs.readFileSync(DAEMON_LOG, 'utf8').trim().slice(-400);
+    tail = fs.readFileSync(logPath, 'utf8').trim().slice(-400);
   } catch { /* ignore */ }
-  throw new Error(`Daemon failed to start on ${socketPath}${tail ? `\n${tail}` : ''}`);
+  throw new Error(`Daemon for profile "${name}" failed to start on ${socketPath}${tail ? `\n${tail}` : ''}`);
+}
+
+function resolveTargetProfile(flags) {
+  if (flags.profile) {
+    const validName = validateProfileName(flags.profile);
+    return getProfile(validName);
+  }
+  return getProfile();
+}
+
+function formatTable(headers, rows) {
+  const widths = headers.map((h, col) => {
+    let w = h.length;
+    for (const row of rows) {
+      const cell = String(row[col] ?? '');
+      if (cell.length > w) w = cell.length;
+    }
+    return w;
+  });
+
+  const formatRow = (cols) => cols
+    .map((val, idx) => (idx === cols.length - 1 ? String(val ?? '') : String(val ?? '').padEnd(widths[idx])))
+    .join('  ')
+    .trimEnd();
+
+  return [formatRow(headers), ...rows.map(formatRow)].join('\n');
+}
+
+function sanitizeProfileSummary(profile) {
+  return {
+    name: profile.name,
+    proxy: profile.config.proxyRedacted,
+    timezoneId: profile.config.timezoneId,
+    locale: profile.config.locale,
+    windowSize: profile.config.windowSize,
+    notes: profile.config.notes,
+    dir: profile.paths.dir,
+  };
+}
+
+async function handleProfileCommand(rest, flags) {
+  const [subcmd, ...args] = rest;
+  if (!subcmd || subcmd === 'help') {
+    printProfileHelp();
+    return;
+  }
+
+  switch (subcmd) {
+    case 'list':
+    case 'ls': {
+      const profiles = listProfiles();
+      const activeName = getActiveProfileName();
+      const liveStates = await Promise.all(profiles.map((p) => probeProfileDaemon(p.paths.socketPath)));
+
+      const items = profiles.map((p, i) => {
+        const live = liveStates[i];
+        let statusText = 'sleeping (0 RAM)';
+        if (live.running) {
+          const tabLabel = live.tabsCount === 1 ? 'tab' : 'tabs';
+          statusText = live.browserRunning
+            ? `running (${live.tabsCount} ${tabLabel})`
+            : 'running (0 tabs, sleeping)';
+        }
+        return {
+          name: p.name,
+          active: p.active,
+          status: statusText,
+          running: live.running,
+          browserRunning: live.browserRunning,
+          tabsCount: live.tabsCount,
+          windowVisible: live.windowVisible,
+          pid: live.pid,
+          proxy: p.config.proxyRedacted,
+          timezoneId: p.config.timezoneId,
+          locale: p.config.locale,
+          windowSize: p.config.windowSize,
+          notes: p.config.notes,
+          dir: p.paths.dir,
+        };
+      });
+
+      if (flags.json) {
+        console.log(JSON.stringify({ activeProfile: activeName, profiles: items }, null, 2));
+        return;
+      }
+
+      const tableRows = items.map((item) => [
+        item.active ? '*' : ' ',
+        item.name,
+        item.status,
+        item.proxy || '-',
+        item.timezoneId || '-',
+        item.locale || '-',
+        item.windowSize || '-',
+        item.notes || '-',
+      ]);
+      console.log(formatTable(
+        [' ', 'NAME', 'STATUS', 'PROXY', 'TIMEZONE', 'LOCALE', 'WINDOW', 'NOTES'],
+        tableRows,
+      ));
+      return;
+    }
+
+    case 'create': {
+      const name = args[0];
+      if (!name) {
+        throw new Error('Usage: sb profile create <name> [--proxy <url>] [--tz <iana>] [--locale <tag>] [--window-size <WxH>] [--notes <text>] [--use]');
+      }
+      const created = createProfile(name, {
+        proxy: flags.proxy,
+        timezoneId: flags.timezoneId,
+        locale: flags.locale,
+        windowSize: flags.windowSize,
+        notes: flags.notes,
+      });
+      let active = getActiveProfileName() === created.name;
+      if (flags.use) {
+        setActiveProfileName(created.name);
+        active = true;
+      }
+
+      const payload = {
+        created: created.name,
+        active,
+        profile: sanitizeProfileSummary(created),
+      };
+      if (flags.json) {
+        console.log(JSON.stringify(payload, null, 2));
+        return;
+      }
+      console.log(`Created profile "${created.name}"${active ? ' (now active)' : ''}.`);
+      const cfg = created.config;
+      const details = [
+        cfg.proxyRedacted ? `proxy=${cfg.proxyRedacted}` : null,
+        cfg.timezoneId ? `tz=${cfg.timezoneId}` : null,
+        cfg.locale ? `locale=${cfg.locale}` : null,
+        cfg.windowSize ? `window=${cfg.windowSize}` : null,
+        cfg.notes ? `notes="${cfg.notes}"` : null,
+      ].filter(Boolean);
+      if (details.length > 0) {
+        console.log(`  ${details.join('  ')}`);
+      }
+      return;
+    }
+
+    case 'update': {
+      const name = args[0];
+      if (!name) {
+        throw new Error('Usage: sb profile update <name> [--proxy <url|none>] [--tz <iana|none>] [--locale <tag|none>] [--window-size <WxH|none>] [--notes <text|none>]');
+      }
+      const patch = {};
+      if (flags.hasProxy) patch.proxy = flags.proxy;
+      if (flags.hasTimezoneId) patch.timezoneId = flags.timezoneId;
+      if (flags.hasLocale) patch.locale = flags.locale;
+      if (flags.hasWindowSize) patch.windowSize = flags.windowSize;
+      if (flags.hasNotes) patch.notes = flags.notes;
+
+      if (Object.keys(patch).length === 0) {
+        throw new Error('Nothing to update. Provide at least one of: --proxy, --tz, --locale, --window-size, --notes.');
+      }
+
+      const updated = updateProfile(name, patch);
+      const running = await isDaemonAlive(updated.paths.socketPath);
+      const payload = {
+        updated: updated.name,
+        restartRequired: running,
+        profile: sanitizeProfileSummary(updated),
+      };
+      if (flags.json) {
+        console.log(JSON.stringify(payload, null, 2));
+        return;
+      }
+      console.log(`Updated profile "${updated.name}".`);
+      const cfg = updated.config;
+      console.log(
+        `  proxy=${cfg.proxyRedacted || '-'}  tz=${cfg.timezoneId || '-'}  locale=${cfg.locale || '-'}  window=${cfg.windowSize || '-'}  notes=${cfg.notes || '-'}`,
+      );
+      if (running) {
+        console.log(`Note: profile "${updated.name}" is currently running; restart it (sb -p ${updated.name} stop) for changes to take effect.`);
+      }
+      return;
+    }
+
+    case 'use': {
+      const name = args[0];
+      if (!name) {
+        throw new Error('Usage: sb profile use <name>');
+      }
+      const activeProfile = setActiveProfileName(name);
+      if (flags.json) {
+        console.log(JSON.stringify({ activeProfile }, null, 2));
+        return;
+      }
+      console.log(`Active profile set to "${activeProfile}".`);
+      return;
+    }
+
+    case 'clone': {
+      const [srcName, dstName] = args;
+      if (!srcName || !dstName) {
+        throw new Error('Usage: sb profile clone <src> <dst>');
+      }
+      const validSrc = validateProfileName(srcName);
+      const validDst = validateProfileName(dstName);
+      if (validSrc === DEFAULT_PROFILE_NAME) {
+        ensureDefaultProfile();
+      } else if (!profileExists(validSrc)) {
+        throw new Error(`Source profile "${validSrc}" does not exist.`);
+      }
+
+      const srcPaths = resolveProfilePaths(validSrc);
+      if (await isDaemonAlive(srcPaths.socketPath)) {
+        throw new Error(`Cannot clone running profile "${validSrc}". Stop profile "${validSrc}" first: sb -p ${validSrc} stop`);
+      }
+
+      const cloned = cloneProfile(validSrc, validDst);
+      const payload = {
+        clonedFrom: validSrc,
+        name: cloned.name,
+        profile: sanitizeProfileSummary(cloned),
+      };
+      if (flags.json) {
+        console.log(JSON.stringify(payload, null, 2));
+        return;
+      }
+      console.log(`Cloned profile "${validSrc}" -> "${cloned.name}".`);
+      return;
+    }
+
+    case 'rm':
+    case 'delete':
+    case 'remove': {
+      const name = args[0];
+      if (!name) {
+        throw new Error('Usage: sb profile rm <name> [--force]');
+      }
+      const validName = validateProfileName(name);
+      if (validName === DEFAULT_PROFILE_NAME && !flags.force) {
+        throw new Error('Refusing to delete the "default" profile. Pass --force to reset it cleanly.');
+      }
+      if (validName !== DEFAULT_PROFILE_NAME && !profileExists(validName)) {
+        throw new Error(`Profile "${validName}" does not exist.`);
+      }
+
+      const paths = resolveProfilePaths(validName);
+      const wasRunning = await isDaemonAlive(paths.socketPath);
+      if (wasRunning) {
+        await stopDaemonAtSocket(paths.socketPath);
+      }
+
+      const result = deleteProfile(validName, { force: Boolean(flags.force) });
+      const payload = { ...result, stoppedDaemon: wasRunning };
+      if (flags.json) {
+        console.log(JSON.stringify(payload, null, 2));
+        return;
+      }
+      if (result.reset) {
+        console.log(`Reset profile "${validName}" to a clean state.`);
+      } else {
+        console.log(`Deleted profile "${validName}". Active profile: "${result.activeProfile}".`);
+      }
+      return;
+    }
+
+    default:
+      throw new Error(`Unknown profile subcommand "${subcmd}". Run "sb profile help" for usage.`);
+  }
 }
 
 async function runDoctor(jsonMode, { noFetch = false } = {}) {
+  const allProfiles = listProfiles();
+  const activeProfileName = getActiveProfileName();
+  const activePaths = resolveProfilePaths();
+
   const report = {
     ok: true,
     node: process.version,
@@ -168,8 +542,25 @@ async function runDoctor(jsonMode, { noFetch = false } = {}) {
       probe: null,
     },
     playwrightCore: { ok: false, version: null },
-    daemon: { running: false, socket: DAEMON_SOCK, pid: null },
-    codesign: { required: process.platform === 'darwin', ok: process.platform !== 'darwin', output: null, sealedResources: null, teamIdentifier: null },
+    profiles: {
+      active: activeProfileName,
+      total: allProfiles.length,
+      running: 0,
+      dir: PROFILES_DIR,
+    },
+    daemon: {
+      profile: activeProfileName,
+      running: false,
+      socket: activePaths.socketPath,
+      pid: null,
+    },
+    codesign: {
+      required: process.platform === 'darwin',
+      ok: process.platform !== 'darwin',
+      output: null,
+      sealedResources: null,
+      teamIdentifier: null,
+    },
   };
 
   // 0. Ensure local git hooks (.githooks) are wired and release-hosted CfT assets are present.
@@ -190,10 +581,10 @@ async function runDoctor(jsonMode, { noFetch = false } = {}) {
 
   // 1. Check ./runtime/cft/
   try {
-    if (fs.existsSync(CFT_MANIFEST)) {
-      const m = JSON.parse(fs.readFileSync(CFT_MANIFEST, 'utf8'));
+    if (fs.existsSync(CFT_MANIFEST_PATH)) {
+      const m = JSON.parse(fs.readFileSync(CFT_MANIFEST_PATH, 'utf8'));
       const abs = path.isAbsolute(m.binary) ? m.binary : path.resolve(PKG_ROOT, m.binary);
-      if (isExec(abs)) {
+      if (isExecutable(abs)) {
         report.cft = { ok: true, path: abs, version: m.version || null, revision: m.revision || null };
       }
     }
@@ -227,7 +618,7 @@ async function runDoctor(jsonMode, { noFetch = false } = {}) {
 
   // 2. Check ./runtime/bin/vdisplay (macOS)
   if (process.platform === 'darwin') {
-    if (isExec(VDISPLAY_BIN)) {
+    if (isExecutable(VDISPLAY_BIN)) {
       const st = fs.statSync(VDISPLAY_BIN);
       try {
         const out = execFileSync(VDISPLAY_BIN, ['--probe'], { encoding: 'utf8', timeout: 3000 }).trim();
@@ -253,19 +644,22 @@ async function runDoctor(jsonMode, { noFetch = false } = {}) {
   }
   if (!report.playwrightCore.ok) report.ok = false;
 
-  // 4. Check daemon without auto-starting
-  if (await isDaemonAlive(DAEMON_SOCK)) {
-    try {
-      const st = await sendRpc(DAEMON_SOCK, 'status', {}, 2000);
-      report.daemon = {
-        running: true,
-        socket: DAEMON_SOCK,
-        pid: st.pid,
-        browserRunning: st.browserRunning,
-        mode: st.browser?.mode || null,
-        tabsCount: st.tabsCount,
-      };
-    } catch { /* ignore */ }
+  // 4. Probe profiles & active daemon without auto-starting
+  const profileProbes = await Promise.all(allProfiles.map((p) => probeProfileDaemon(p.paths.socketPath)));
+  report.profiles.running = profileProbes.filter((s) => s.running).length;
+
+  const activeLive = await probeProfileDaemon(activePaths.socketPath);
+  if (activeLive.running) {
+    report.daemon = {
+      profile: activeProfileName,
+      running: true,
+      socket: activePaths.socketPath,
+      pid: activeLive.pid,
+      browserRunning: activeLive.browserRunning,
+      mode: activeLive.mode,
+      windowVisible: activeLive.windowVisible,
+      tabsCount: activeLive.tabsCount,
+    };
   }
 
   if (jsonMode) {
@@ -273,7 +667,7 @@ async function runDoctor(jsonMode, { noFetch = false } = {}) {
   } else {
     const icon = (v) => (v ? '✅' : '❌');
     console.log(`stealth-browser doctor (${report.platform}, Node ${report.node})\n`);
-    console.log(`${icon(report.cft.ok)} Bundled CfT     : ${report.cft.ok ? `${report.cft.version} (rev ${report.cft.revision}) -> ${report.cft.path}` : `MISSING / not executable (see ${CFT_MANIFEST})`}`);
+    console.log(`${icon(report.cft.ok)} Bundled CfT     : ${report.cft.ok ? `${report.cft.version} (rev ${report.cft.revision}) -> ${report.cft.path}` : `MISSING / not executable (see ${CFT_MANIFEST_PATH})`}`);
     if (report.releaseAssets.items.length > 0 || !report.releaseAssets.ok) {
       if (report.releaseAssets.ok) {
         const summary = report.releaseAssets.items
@@ -300,30 +694,133 @@ async function runDoctor(jsonMode, { noFetch = false } = {}) {
       console.log(`➖ macOS vdisplay  : skipped on ${process.platform}`);
     }
     console.log(`${icon(report.playwrightCore.ok)} patchright-core : ${report.playwrightCore.ok ? `v${report.playwrightCore.version} (Runtime.enable patched)` : 'MISSING (run: npm install)'}`);
-    console.log(`ℹ️  Daemon          : ${report.daemon.running ? `running (pid=${report.daemon.pid}, browser=${report.daemon.browserRunning ? report.daemon.mode : 'sleeping'}, tabs=${report.daemon.tabsCount})` : 'stopped (0 RAM)'}`);
+    console.log(`ℹ️  Profiles        : ${report.profiles.total} total, active="${report.profiles.active}"${report.profiles.running ? ` (${report.profiles.running} running)` : ''}`);
+    console.log(`ℹ️  Daemon          : ${report.daemon.running ? `running [profile=${report.daemon.profile}] (pid=${report.daemon.pid}, browser=${report.daemon.browserRunning ? report.daemon.mode : 'sleeping'}, tabs=${report.daemon.tabsCount})` : `stopped [profile=${report.daemon.profile}] (0 RAM)`}`);
   }
   process.exit(report.ok ? 0 : 1);
+}
+
+function parseNumberFlag(flagName, rawValue, { positive = false } = {}) {
+  const n = Number(rawValue);
+  if (!Number.isFinite(n) || (positive && n <= 0)) {
+    throw new Error(`Invalid value "${rawValue}" for ${flagName}: expected a ${positive ? 'positive ' : ''}number.`);
+  }
+  return n;
 }
 
 function parseFlags(rawArgs) {
   const positional = [];
   const flags = {};
+
+  const takeValue = (flagName, inlineVal, nextIdx) => {
+    if (inlineVal !== null) return { value: inlineVal, consumed: false };
+    if (nextIdx >= rawArgs.length) {
+      throw new Error(`Option "${flagName}" requires a value.`);
+    }
+    return { value: rawArgs[nextIdx], consumed: true };
+  };
+
   for (let i = 0; i < rawArgs.length; i++) {
     const a = rawArgs[i];
-    if (a === '--json') flags.json = true;
-    else if (a === '--headless') flags.headless = true;
-    else if (a === '--visible') flags.visible = true;
-    else if (a === '--full' || a === '--full-page') flags.fullPage = true;
-    else if (a === '--fingerprint') flags.fingerprint = true;
-    else if (a === '--local') flags.local = true;
-    else if (a === '--no-fetch') flags.noFetch = true;
-    else if (a === '--foreground') flags.foreground = true;
-    else if (a === '--idle-ms' && rawArgs[i + 1]) flags.idleMs = Number(rawArgs[++i]);
-    else if (a === '--timeout' && rawArgs[i + 1]) flags.timeout = Number(rawArgs[++i]);
-    else if (a === '--max-chars' && rawArgs[i + 1]) flags.maxChars = Number(rawArgs[++i]);
-    else if (a === '--wait-until' && rawArgs[i + 1]) flags.waitUntil = rawArgs[++i];
-    else if (a === '-h' || a === '--help') flags.help = true;
-    else positional.push(a);
+    if (a === '--') {
+      positional.push(...rawArgs.slice(i + 1));
+      break;
+    }
+
+    let opt = a;
+    let inlineVal = null;
+    if (a.startsWith('-')) {
+      const eqIdx = a.indexOf('=');
+      if (eqIdx > 1) {
+        opt = a.slice(0, eqIdx);
+        inlineVal = a.slice(eqIdx + 1);
+      }
+    }
+
+    if (opt === '--json') flags.json = true;
+    else if (opt === '--headless') flags.headless = true;
+    else if (opt === '--visible') flags.visible = true;
+    else if (opt === '--full' || opt === '--full-page') flags.fullPage = true;
+    else if (opt === '--fingerprint') flags.fingerprint = true;
+    else if (opt === '--local') flags.local = true;
+    else if (opt === '--no-fetch') flags.noFetch = true;
+    else if (opt === '--foreground') flags.foreground = true;
+    else if (opt === '--all') flags.all = true;
+    else if (opt === '--use') flags.use = true;
+    else if (opt === '--force' || opt === '-f') flags.force = true;
+    else if (opt === '-h' || opt === '--help') flags.help = true;
+    else if (opt === '-p' || opt === '--profile') {
+      const { value, consumed } = takeValue(opt, inlineVal, i + 1);
+      if (consumed) i++;
+      flags.profile = value;
+    } else if (opt === '--proxy') {
+      const { value, consumed } = takeValue(opt, inlineVal, i + 1);
+      if (consumed) i++;
+      flags.proxy = value;
+      flags.hasProxy = true;
+    } else if (opt === '--tz' || opt === '--timezone') {
+      const { value, consumed } = takeValue(opt, inlineVal, i + 1);
+      if (consumed) i++;
+      flags.timezoneId = value;
+      flags.hasTimezoneId = true;
+    } else if (opt === '--locale') {
+      const { value, consumed } = takeValue(opt, inlineVal, i + 1);
+      if (consumed) i++;
+      flags.locale = value;
+      flags.hasLocale = true;
+    } else if (opt === '--window-size') {
+      const { value, consumed } = takeValue(opt, inlineVal, i + 1);
+      if (consumed) i++;
+      flags.windowSize = value;
+      flags.hasWindowSize = true;
+    } else if (opt === '--notes') {
+      const { value, consumed } = takeValue(opt, inlineVal, i + 1);
+      if (consumed) i++;
+      flags.notes = value;
+      flags.hasNotes = true;
+    } else if (opt === '--fps') {
+      const { value, consumed } = takeValue(opt, inlineVal, i + 1);
+      if (consumed) i++;
+      flags.fps = parseNumberFlag(opt, value, { positive: true });
+    } else if (opt === '--proto') {
+      const { value, consumed } = takeValue(opt, inlineVal, i + 1);
+      if (consumed) i++;
+      flags.proto = value;
+    } else if (opt === '--idle-ms') {
+      const { value, consumed } = takeValue(opt, inlineVal, i + 1);
+      if (consumed) i++;
+      flags.idleMs = parseNumberFlag(opt, value, { positive: true });
+    } else if (opt === '--timeout') {
+      const { value, consumed } = takeValue(opt, inlineVal, i + 1);
+      if (consumed) i++;
+      flags.timeout = parseNumberFlag(opt, value, { positive: true });
+    } else if (opt === '--max-chars') {
+      const { value, consumed } = takeValue(opt, inlineVal, i + 1);
+      if (consumed) i++;
+      flags.maxChars = parseNumberFlag(opt, value, { positive: true });
+    } else if (opt === '--wait-until') {
+      const { value, consumed } = takeValue(opt, inlineVal, i + 1);
+      if (consumed) i++;
+      flags.waitUntil = value;
+    } else if (opt === '--left') {
+      const { value, consumed } = takeValue(opt, inlineVal, i + 1);
+      if (consumed) i++;
+      flags.left = parseNumberFlag(opt, value);
+    } else if (opt === '--top') {
+      const { value, consumed } = takeValue(opt, inlineVal, i + 1);
+      if (consumed) i++;
+      flags.top = parseNumberFlag(opt, value);
+    } else if (opt === '--width') {
+      const { value, consumed } = takeValue(opt, inlineVal, i + 1);
+      if (consumed) i++;
+      flags.width = parseNumberFlag(opt, value, { positive: true });
+    } else if (opt === '--height') {
+      const { value, consumed } = takeValue(opt, inlineVal, i + 1);
+      if (consumed) i++;
+      flags.height = parseNumberFlag(opt, value, { positive: true });
+    } else {
+      positional.push(a);
+    }
   }
   return { positional, flags };
 }
@@ -354,9 +851,18 @@ async function main() {
   const { positional, flags } = parseFlags(process.argv.slice(2));
   const [cmd, ...rest] = positional;
 
-  if (!cmd || flags.help || cmd === 'help') {
+  if (!cmd || cmd === 'help' || (flags.help && cmd !== 'profile')) {
     printHelp();
     process.exit(0);
+  }
+
+  if (cmd === 'profile') {
+    if (flags.help) {
+      printProfileHelp();
+      return;
+    }
+    await handleProfileCommand(rest, flags);
+    return;
   }
 
   if (cmd === 'doctor') {
@@ -376,44 +882,113 @@ async function main() {
     return;
   }
 
+  if (cmd === 'stop' && flags.all) {
+    const profiles = listProfiles();
+    const seenSockets = new Set();
+    const targets = [];
+    for (const p of profiles) {
+      seenSockets.add(p.paths.socketPath);
+      targets.push({ name: p.name, socketPath: p.paths.socketPath });
+    }
+    if (!seenSockets.has(DAEMON_SOCK) && fs.existsSync(DAEMON_SOCK)) {
+      targets.push({ name: 'legacy', socketPath: DAEMON_SOCK });
+    }
+
+    const stoppedNames = [];
+    const results = [];
+    for (const target of targets) {
+      if (await isDaemonAlive(target.socketPath)) {
+        const res = await stopDaemonAtSocket(target.socketPath);
+        stoppedNames.push(target.name);
+        results.push({ profile: target.name, ...res });
+      }
+    }
+
+    const payload = {
+      stoppedAll: true,
+      count: stoppedNames.length,
+      stopped: stoppedNames,
+      results,
+    };
+    if (flags.json) {
+      console.log(JSON.stringify(payload, null, 2));
+    } else if (stoppedNames.length === 0) {
+      console.log('All profiles are already stopped (0 RAM).');
+    } else {
+      console.log(`Stopped ${stoppedNames.length} profile(s): ${stoppedNames.join(', ')}`);
+    }
+    return;
+  }
+
+  const targetProfile = resolveTargetProfile(flags);
+  const { paths: profilePaths } = targetProfile;
+
   if (cmd === 'status') {
-    if (!(await isDaemonAlive(DAEMON_SOCK))) {
-      const stopped = { running: false, browserRunning: false, ramBytes: 0, socket: DAEMON_SOCK };
+    if (!(await isDaemonAlive(profilePaths.socketPath))) {
+      const stopped = {
+        profile: targetProfile.name,
+        profileName: targetProfile.name,
+        running: false,
+        browserRunning: false,
+        windowVisible: false,
+        ramBytes: 0,
+        socket: profilePaths.socketPath,
+        config: {
+          proxy: targetProfile.config.proxyRedacted,
+          timezoneId: targetProfile.config.timezoneId,
+          locale: targetProfile.config.locale,
+          windowSize: targetProfile.config.windowSize,
+        },
+      };
       console.log(JSON.stringify(stopped, null, 2));
       return;
     }
-    const data = await sendRpc(DAEMON_SOCK, 'status');
-    printResult(cmd, data, Boolean(flags.json));
+    const data = await sendRpc(profilePaths.socketPath, 'status');
+    printResult(cmd, { profile: data.profileName || targetProfile.name, ...data }, Boolean(flags.json));
     return;
   }
 
   if (cmd === 'stop') {
-    if (!(await isDaemonAlive(DAEMON_SOCK))) {
-      const res = { stopped: true, alreadyStopped: true };
-      console.log(JSON.stringify(res, null, 2));
-      return;
-    }
-    const data = await sendRpc(DAEMON_SOCK, 'stop', {}, 15000);
-    // Wait briefly for socket unlink so daemon is fully down before returning.
-    const deadline = Date.now() + 5000;
-    while (Date.now() < deadline && fs.existsSync(DAEMON_SOCK)) {
-      await new Promise((r) => setTimeout(r, 80));
-    }
-    printResult(cmd, data, Boolean(flags.json));
+    const res = await stopDaemonAtSocket(profilePaths.socketPath);
+    printResult(cmd, { profile: targetProfile.name, ...res }, Boolean(flags.json));
     return;
   }
 
-  // Lazy-start daemon for any browser command.
   const daemonFlags = [];
   if (flags.headless) daemonFlags.push('--headless');
   if (flags.visible) daemonFlags.push('--visible');
   if (flags.idleMs) daemonFlags.push('--idle-ms', String(flags.idleMs));
-  await ensureDaemonRunning(DAEMON_SOCK, daemonFlags);
+
+  if (cmd === 'watch' || cmd === 'view') {
+    if (flags.proto && flags.proto !== 'ansi' && flags.proto !== 'kitty') {
+      throw new Error(`Invalid --proto "${flags.proto}": expected "ansi" or "kitty".`);
+    }
+    // Ensure lightweight daemon is running in standby without waking Chrome if sleeping.
+    await ensureDaemonRunning(profilePaths, daemonFlags);
+    await runWatch({
+      socketPath: profilePaths.socketPath,
+      profileName: targetProfile.name,
+      proto: flags.proto,
+      maxFps: flags.fps,
+    });
+    return;
+  }
 
   let params = { timeout: flags.timeout };
   switch (cmd) {
     case 'start':
       params = { headless: flags.headless, visible: flags.visible, idleMs: flags.idleMs };
+      break;
+    case 'show':
+      params = {
+        ...(flags.left !== undefined ? { left: flags.left } : {}),
+        ...(flags.top !== undefined ? { top: flags.top } : {}),
+        ...(flags.width !== undefined ? { width: flags.width } : {}),
+        ...(flags.height !== undefined ? { height: flags.height } : {}),
+      };
+      break;
+    case 'hide':
+      params = {};
       break;
     case 'open':
     case 'goto':
@@ -471,7 +1046,10 @@ async function main() {
       throw new Error(`Unknown command "${cmd}". Run "sb --help" for usage.`);
   }
 
-  const data = await sendRpc(DAEMON_SOCK, cmd, params, Math.max(60000, (flags.timeout || 0) + 15000));
+  // Lazy-start daemon for any valid browser command.
+  await ensureDaemonRunning(profilePaths, daemonFlags);
+
+  const data = await sendRpc(profilePaths.socketPath, cmd, params, Math.max(60000, (flags.timeout || 0) + 15000));
   printResult(cmd, data, Boolean(flags.json));
 }
 
