@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // src/daemon.mjs — Lazy auto-sleep Unix Socket daemon for stealth-browser.
 //   * Serves NDJSON JSON-RPC (plus streaming read-only `watch` connections) over Unix socket.
-//   * Lazily starts bundled CfT (+ macOS CGVirtualDisplay) with per-profile L1/L2 isolation.
+//   * Lazily starts genuine Google Chrome kernel (+ macOS CGVirtualDisplay) with per-profile L1/L2 isolation.
 //   * Uses patchright-core for 95% of Agent / dev interactions, and CDP for background tab
 //     creation (Target.createTarget background:true), live screencast preview, window show/hide,
 //     and graceful Browser.close.
@@ -11,18 +11,19 @@
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
-import {
-  launch,
-  browserInfo,
-  createBackgroundTab,
-  closeBrowserGracefully,
-  showBrowserWindow,
-  hideBrowserWindow,
-} from '../index.mjs';
+import { spawn } from 'node:child_process';
 import {
   RUNTIME_DIR,
+  KERNEL_DIR,
+  KERNEL_LOCK_PATH,
   PROFILES_DIR,
+  SCREENSHOTS_DIR,
+  ensureSecureDir,
+  isSubPath,
+  readKernelLock,
+  resolveBundledKernel,
 } from './runtime.mjs';
+import { ensureKernelInstalled } from './kernel-fetch.mjs';
 import {
   DEFAULT_PROFILE_NAME,
   validateProfileName,
@@ -31,16 +32,108 @@ import {
   redactProxy,
   buildLaunchOptionsFromProfile,
 } from './profiles.mjs';
+import { acquireProfileLease, withProfileLease } from './engine-guard.mjs';
 import { readPngDimensions } from './png-ansi.mjs';
+import { createTabManager } from './tabs.mjs';
 
-const DEFAULT_IDLE_MS = 10 * 60 * 1000; // 10 minutes
+let browserModPromise = null;
+function loadBrowserModule() {
+  if (!browserModPromise) browserModPromise = import('../index.mjs');
+  return browserModPromise;
+}
+
+let loginModPromise = null;
+function loadLoginModule() {
+  if (!loginModPromise) loginModPromise = import('./login.mjs');
+  return loginModPromise;
+}
+
+let passkeyModPromise = null;
+function loadPasskeyModule() {
+  if (!passkeyModPromise) passkeyModPromise = import('./passkey.mjs');
+  return passkeyModPromise;
+}
+
+function getSleepingBrowserMeta() {
+  try {
+    const kernel = resolveBundledKernel();
+    return {
+      engine: kernel.engine,
+      binary: kernel.binary,
+      version: kernel.version,
+      bundleVersion: kernel.bundleVersion,
+      installed: true,
+      pid: null,
+      generation: null,
+      mode: 'sleeping',
+    };
+  } catch {
+    let lock = null;
+    try {
+      lock = readKernelLock(KERNEL_LOCK_PATH);
+    } catch { /* ignore */ }
+    return {
+      engine: 'chrome',
+      binary: null,
+      version: lock?.version || null,
+      bundleVersion: lock?.bundleVersion || null,
+      installed: false,
+      pid: null,
+      generation: null,
+      mode: 'sleeping',
+    };
+  }
+}
+
+const DEFAULT_IDLE_MS = 3 * 60 * 1000; // 3 minutes
+const DEFAULT_MAX_ACTIVE_TABS = 2;
+const PROTOCOL_VERSION = 1;
+const MAX_RECENT_ACTIVITY = 50;
 const WATCH_BACKPRESSURE_BYTES = 512 * 1024;
 const WATCH_FALLBACK_MS = 500;
 const WATCH_MAX_LINE_BYTES = 1024 * 1024;
+const EXTERNAL_URL_PROTOCOLS = new Set(['http:', 'https:', 'file:']);
 
-function isSubPath(childPath, parentPath) {
-  const rel = path.relative(path.resolve(parentPath), path.resolve(childPath));
-  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+const PASSIVE_COMMANDS = new Set(['ping', 'status', 'subscribe']);
+const MUTATING_COMMANDS = new Set([
+  'open',
+  'goto',
+  'back',
+  'forward',
+  'reload',
+  'new-tab',
+  'close-tab',
+  'trim',
+  'pin',
+  'unpin',
+  'click',
+  'fill',
+  'type',
+  'press',
+  'eval',
+  'login',
+  'passkey-enroll',
+]);
+
+function notifyHumanInputNeeded(profileName, stage, domain) {
+  if (process.platform !== 'darwin') return;
+  try {
+    const label = domain ? `${domain} (${stage})` : stage;
+    const msg = `Profile "${profileName}" needs manual input for ${label}`;
+    const child = spawn(
+      'osascript',
+      [
+        '-e', 'on run argv',
+        '-e', 'display notification (item 1 of argv) with title "StealthBrowser"',
+        '-e', 'end run',
+        '--',
+        msg,
+      ],
+      { detached: true, stdio: 'ignore' },
+    );
+    child.on('error', () => {});
+    child.unref();
+  } catch { /* ignore */ }
 }
 
 function clampInt(val, min, max, fallback) {
@@ -64,13 +157,19 @@ function readPngDimsFromBase64(b64) {
   }
 }
 
+function clampMaxActiveTabs(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return DEFAULT_MAX_ACTIVE_TABS;
+  return Math.max(1, Math.min(20, Math.floor(n)));
+}
+
 function parseCliArgs(argv) {
   let profileName = null;
   let socketPath = null;
   let pidPath = null;
   let profileDir = null;
   let idleMs = Number(process.env.SB_IDLE_TIMEOUT_MS) || DEFAULT_IDLE_MS;
-  let headless = false;
+  let maxActiveTabs = clampMaxActiveTabs(process.env.SB_MAX_ACTIVE_TABS);
   let visible = false;
 
   for (let i = 0; i < argv.length; i++) {
@@ -82,8 +181,11 @@ function parseCliArgs(argv) {
     else if (a === '--idle-ms' && argv[i + 1]) {
       const n = Number(argv[++i]);
       if (Number.isFinite(n) && n > 0) idleMs = n;
-    } else if (a === '--headless') headless = true;
-    else if (a === '--visible') visible = true;
+    } else if (a === '--max-active-tabs' && argv[i + 1]) {
+      maxActiveTabs = clampMaxActiveTabs(argv[++i]);
+    } else if (a === '--headless' || a.startsWith('--headless=')) {
+      throw new Error('--headless mode has been removed; use default virtual-display mode or --visible.');
+    } else if (a === '--visible') visible = true;
   }
 
   const resolvedDefaults = profileName
@@ -96,14 +198,29 @@ function parseCliArgs(argv) {
     : (!profileName && !process.env.SB_PROFILE_NAME?.trim() && Boolean(process.env.SB_PROFILE?.trim())
       && !isSubPath(effectiveProfileDir, PROFILES_DIR));
 
+  const lockPath = !explicitProfilePath
+    ? resolvedDefaults.lockPath
+    : path.join(path.dirname(effectiveProfileDir), '.profile.lock');
+  const daemonLockPath = `${lockPath}.daemon`;
+  const crashpadDir = !explicitProfilePath
+    ? resolvedDefaults.crashpadDir
+    : path.join(path.dirname(effectiveProfileDir), 'crashpad');
+  const sessionPath = !explicitProfilePath
+    ? resolvedDefaults.sessionPath
+    : path.join(path.dirname(effectiveProfileDir), 'session-tabs.json');
+
   return {
     profileName: effectiveProfileName,
     socketPath: socketPath || resolvedDefaults.socketPath,
     pidPath: pidPath || resolvedDefaults.pidPath,
     profileDir: effectiveProfileDir,
+    lockPath,
+    daemonLockPath,
+    crashpadDir,
+    sessionPath,
     explicitProfilePath,
     idleMs,
-    headless,
+    maxActiveTabs,
     visible,
   };
 }
@@ -113,6 +230,7 @@ const startedAt = Date.now();
 let lastActivityAt = Date.now();
 let idleTimer = null;
 let server = null;
+let daemonLease = null;
 let shuttingDown = false;
 
 let ctx = null;
@@ -122,6 +240,21 @@ let lastLoadedProfileConfig = null;
 
 const activeSockets = new Set();
 const watchers = new Set();
+const subscribers = new Set();
+const activeRequests = new Map();
+const recentActivity = [];
+let takeoverActive = false;
+let lastCaller = null;
+let reqSeq = 1;
+
+const tabManager = createTabManager({
+  maxActiveTabs: config.maxActiveTabs,
+  isTakeoverActive: () => takeoverActive,
+  onActivePageChanged: (page) => {
+    activePage = page && !(typeof page.isClosed === 'function' && page.isClosed()) ? page : null;
+    notifyWatchersPageChanged();
+  },
+});
 
 function pauseIdleTimer() {
   if (idleTimer) {
@@ -133,11 +266,148 @@ function pauseIdleTimer() {
 function resetIdleTimer() {
   lastActivityAt = Date.now();
   pauseIdleTimer();
-  if (watchers.size > 0 || shuttingDown) return;
+  if (watchers.size > 0 || takeoverActive || activeRequests.size > 0 || shuttingDown) return;
   idleTimer = setTimeout(() => {
     shutdown('idle-timeout').catch(() => process.exit(0));
   }, config.idleMs);
   idleTimer.unref();
+}
+
+function cleanText(val, maxLen = 96) {
+  if (typeof val !== 'string') return '';
+  return val.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, maxLen);
+}
+
+function sanitizeCallerMeta(meta) {
+  if (!meta || typeof meta !== 'object') return null;
+  const caller = cleanText(meta.caller || 'unknown', 32) || 'unknown';
+  const label = cleanText(meta.label || caller, 48) || caller;
+  const kind = cleanText(meta.kind || 'unknown', 16) || 'unknown';
+  const cwd = cleanText(meta.cwd || '', 240);
+  const workspace = cleanText(meta.workspace || (cwd ? path.basename(cwd) : ''), 64);
+  const confidence = cleanText(meta.confidence || 'none', 16) || 'none';
+  return {
+    caller,
+    label,
+    kind,
+    pid: Number.isInteger(meta.pid) ? meta.pid : null,
+    ppid: Number.isInteger(meta.ppid) ? meta.ppid : null,
+    cwd: cwd || null,
+    workspace: workspace || null,
+    confidence,
+  };
+}
+
+function sanitizeUrlForActivity(rawUrl) {
+  const s = cleanText(rawUrl || '', 200);
+  if (!s) return '';
+  try {
+    const normalized = /^[a-zA-Z][a-zA-Z\d+.-]*:/.test(s) ? s : `https://${s}`;
+    const u = new URL(normalized);
+    if (u.protocol === 'http:' || u.protocol === 'https:') {
+      return `${u.origin}${u.pathname}`;
+    }
+    return `${u.protocol}//${u.host || ''}`;
+  } catch {
+    return s.split(/[?#]/)[0];
+  }
+}
+
+function sanitizeCommandSummary(cmd, params = {}) {
+  switch (cmd) {
+    case 'open':
+    case 'goto':
+    case 'new-tab':
+    case 'open-external':
+      return `${cmd} ${sanitizeUrlForActivity(params.url) || 'about:blank'}`.trim();
+    case 'click':
+    case 'text':
+    case 'html':
+      return `${cmd} ${cleanText(params.selector || 'body', 64)}`.trim();
+    case 'fill':
+    case 'type':
+      return `${cmd} ${cleanText(params.selector || '', 64)}`.trim();
+    case 'press':
+      return `${cmd} ${cleanText(params.key || '', 24)}${params.selector ? ` (${cleanText(params.selector, 48)})` : ''}`;
+    case 'wait':
+      return params.ms !== undefined ? `wait ${Number(params.ms)}ms` : `wait ${cleanText(params.selector || '', 64)}`;
+    case 'eval':
+      return `eval (${typeof params.expr === 'string' ? params.expr.length : 0} chars)`;
+    case 'login':
+      return 'login';
+    case 'passkey-enroll':
+      return 'passkey-enroll';
+    case 'screenshot':
+      return `screenshot ${params.path ? path.basename(cleanText(params.path, 120)) : 'viewport'}`;
+    case 'switch':
+    case 'close-tab':
+    case 'pin':
+    case 'unpin':
+      return `${cmd} ${params.index !== undefined ? `#${params.index}` : ''}`.trim();
+    case 'trim':
+      return `trim${params.keep !== undefined ? ` (keep=${params.keep})` : ''}`;
+    default:
+      return cmd;
+  }
+}
+
+function categorizeError(err) {
+  const msg = String(err?.message || err || '');
+  if (/takeover/i.test(msg)) return 'takeover-locked';
+  if (/timeout/i.test(msg)) return 'timeout';
+  if (/Unknown command/i.test(msg)) return 'invalid-command';
+  if (/Missing required/i.test(msg)) return 'invalid-params';
+  return 'execution-error';
+}
+
+function broadcastEvent(type, payload = {}) {
+  const line = `${JSON.stringify({
+    type,
+    ts: Date.now(),
+    profileName: config.profileName,
+    ...payload,
+  })}\n`;
+  for (const sub of subscribers) {
+    sub.sendLine(line);
+  }
+}
+
+function recordActivityEnd(entry) {
+  recentActivity.push(entry);
+  if (recentActivity.length > MAX_RECENT_ACTIVITY) {
+    recentActivity.splice(0, recentActivity.length - MAX_RECENT_ACTIVITY);
+  }
+}
+
+class SubscribeClient {
+  constructor(conn) {
+    this.conn = conn;
+    this.closed = false;
+  }
+
+  send(obj) {
+    return this.sendLine(`${JSON.stringify(obj)}\n`);
+  }
+
+  sendLine(line) {
+    if (this.closed || this.conn.destroyed || !this.conn.writable) return false;
+    if (this.conn.writableLength > WATCH_BACKPRESSURE_BYTES) return false;
+    try {
+      this.conn.write(line);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  close({ sendEndReason = null } = {}) {
+    if (this.closed) return;
+    if (sendEndReason) {
+      this.send({ type: 'end', reason: sendEndReason, ts: Date.now(), profileName: config.profileName });
+    }
+    this.closed = true;
+    subscribers.delete(this);
+  }
 }
 
 function getLivePages() {
@@ -160,6 +430,9 @@ function buildStatusConfigSummary(profileConfig) {
     timezoneId: profileConfig?.timezoneId ?? null,
     locale: profileConfig?.locale ?? null,
     windowSize: profileConfig?.windowSize ?? null,
+    downloadDir: profileConfig?.downloadDir ?? null,
+    themeColor: profileConfig?.themeColor ?? null,
+    prefs: profileConfig?.prefs ?? null,
   };
 }
 
@@ -458,7 +731,7 @@ async function ensureBrowser(launchOverrides = {}) {
   if (ctx) return ctx;
   if (launchingPromise) return launchingPromise;
 
-  launchingPromise = (async () => {
+  launchingPromise = withProfileLease(config.lockPath, async () => {
     const overrideProfilePath = launchOverrides.profile ? path.resolve(launchOverrides.profile) : null;
     const useExternalPath = overrideProfilePath
       ? !isSubPath(overrideProfilePath, PROFILES_DIR)
@@ -477,42 +750,67 @@ async function ensureBrowser(launchOverrides = {}) {
       }
     }
 
+    if (launchOverrides.headless === true) {
+      throw new Error('--headless mode has been removed; use default virtual-display mode or --visible.');
+    }
+
     const profileDir = overrideProfilePath || config.profileDir;
     fs.mkdirSync(profileDir, { recursive: true });
-    const headless = launchOverrides.headless ?? config.headless;
     const visible = launchOverrides.visible ?? config.visible;
 
     const launchOpts = {
-      headless,
       visible,
       ...(profileLaunchOpts?.windowSize ? { windowSize: profileLaunchOpts.windowSize } : {}),
       ...(profileLaunchOpts?.vdisplayName ? { vdisplayName: profileLaunchOpts.vdisplayName } : {}),
       ...(profileLaunchOpts?.vdisplaySerial ? { vdisplaySerial: profileLaunchOpts.vdisplaySerial } : {}),
+      ...(profileLaunchOpts?.downloadDir ? { downloadDir: profileLaunchOpts.downloadDir } : {}),
+      crashpadDir: profileLaunchOpts?.crashpadDir || config.crashpadDir,
+      ...(profileLaunchOpts?.themeColor !== undefined ? { themeColor: profileLaunchOpts.themeColor } : {}),
+      ...(profileLaunchOpts?.preferences ? { preferences: profileLaunchOpts.preferences } : {}),
       ...(profileLaunchOpts?.contextOptions && Object.keys(profileLaunchOpts.contextOptions).length > 0
         ? { contextOptions: profileLaunchOpts.contextOptions }
         : {}),
     };
 
+    await ensureKernelInstalled({ silent: true });
+    const { launch, createBackgroundTab } = await loadBrowserModule();
     const launched = await launch(profileDir, launchOpts);
     ctx = launched;
-    setActivePage(getLivePages()[0] || null);
-    ctx.on('page', (page) => {
-      if (!activePage || activePage.isClosed()) {
-        setActivePage(page);
-      }
-      page.once('close', () => {
-        if (activePage === page) {
-          setActivePage(getLivePages()[0] || null);
-        }
-      });
+    tabManager.setShuttingDown(false);
+    tabManager.attachContext(ctx, {
+      createBackgroundTab: (url) => createBackgroundTab(launched, url),
+    });
+    if (fs.existsSync(config.sessionPath)) {
+      await tabManager.restoreSession(config.sessionPath).catch(() => {});
+    }
+    setActivePage(tabManager.getActivePage() || getLivePages()[0] || null);
+    broadcastEvent('display.changed', {
+      browserRunning: true,
+      displayId: ctx.__stealth?.vdisplay?.displayId ?? null,
+      vdisplay: ctx.__stealth?.vdisplay ?? null,
+      windowVisible: Boolean(ctx.__stealth?.windowVisible),
+      browserPid: ctx.__stealth?.pid ?? null,
+      browserExe: ctx.__stealth?.binary ?? null,
+      browserGeneration: ctx.__stealth?.generation ?? null,
     });
     ctx.once('close', () => {
+      tabManager.detachContext();
       ctx = null;
       activePage = null;
+      takeoverActive = false;
       notifyWatchersPageChanged();
+      broadcastEvent('display.changed', {
+        browserRunning: false,
+        displayId: null,
+        vdisplay: null,
+        windowVisible: false,
+        browserPid: null,
+        browserExe: null,
+        browserGeneration: null,
+      });
     });
     return ctx;
-  })().finally(() => {
+  }).finally(() => {
     launchingPromise = null;
   });
 
@@ -521,37 +819,9 @@ async function ensureBrowser(launchOverrides = {}) {
 
 async function ensureActivePage() {
   await ensureBrowser();
-  if (activePage && !activePage.isClosed()) return activePage;
-  const pages = getLivePages();
-  if (pages.length > 0) {
-    setActivePage(pages[0]);
-    return activePage;
-  }
-  const page = await createBackgroundTab(ctx, 'about:blank');
+  const page = await tabManager.ensureActivePage();
   setActivePage(page);
-  return activePage;
-}
-
-function resolveTabIndex(pages, indexArg) {
-  if (indexArg === undefined || indexArg === null) {
-    const idx = pages.indexOf(activePage);
-    return idx >= 0 ? idx : 0;
-  }
-  const idx = Number(indexArg);
-  if (!Number.isInteger(idx) || idx < 0 || idx >= pages.length) {
-    throw new RangeError(`Tab index ${indexArg} out of range (0..${Math.max(0, pages.length - 1)})`);
-  }
-  return idx;
-}
-
-async function listTabs() {
-  const pages = getLivePages();
-  return Promise.all(pages.map(async (p, index) => ({
-    index,
-    active: p === activePage,
-    url: p.url(),
-    title: await p.title().catch(() => ''),
-  })));
+  return page;
 }
 
 async function takeSnapshot(page, maxChars = 6000) {
@@ -631,41 +901,68 @@ async function takeSnapshot(page, maxChars = 6000) {
   }, maxChars);
 }
 
-async function handleCommand(cmd, params = {}) {
-  resetIdleTimer();
+function buildStatusSnapshot() {
+  const idleElapsedMs = Date.now() - lastActivityAt;
+  const profileConfig = loadProfileConfigSafe();
+  const counts = ctx
+    ? tabManager.getCounts()
+    : { total: 0, active: 0, suspended: 0, maxActiveTabs: config.maxActiveTabs };
+  return {
+    running: true,
+    protocolVersion: PROTOCOL_VERSION,
+    pid: process.pid,
+    profileName: config.profileName,
+    socket: config.socketPath,
+    profile: config.profileDir,
+    uptimeMs: Date.now() - startedAt,
+    idleTimeoutMs: config.idleMs,
+    idleRemainingMs: (watchers.size > 0 || takeoverActive || activeRequests.size > 0)
+      ? config.idleMs
+      : Math.max(0, config.idleMs - idleElapsedMs),
+    watchersCount: watchers.size,
+    subscribersCount: subscribers.size,
+    takeoverActive,
+    browserRunning: Boolean(ctx),
+    windowVisible: Boolean(ctx?.__stealth?.windowVisible),
+    config: buildStatusConfigSummary(profileConfig),
+    browser: ctx ? ctx.__stealth : getSleepingBrowserMeta(),
+    tabsCount: counts.total,
+    activeTabsCount: counts.active,
+    suspendedTabsCount: counts.suspended,
+    maxActiveTabs: counts.maxActiveTabs,
+    activeUrl: activePage && !activePage.isClosed() ? activePage.url() : null,
+    activeRequests: [...activeRequests.values()],
+    lastCaller,
+    recentActivity: recentActivity.slice(-20),
+  };
+}
+
+async function handleCommand(cmd, params = {}, callerMeta = null) {
+  if (!PASSIVE_COMMANDS.has(cmd)) {
+    resetIdleTimer();
+  }
+
+  if (takeoverActive && MUTATING_COMMANDS.has(cmd) && params.force !== true) {
+    throw new Error(
+      `Profile "${config.profileName}" is under manual human takeover; run "sb hide" (or pass force) before "${cmd}".`,
+    );
+  }
 
   switch (cmd) {
     case 'ping':
-      return { pong: true, pid: process.pid };
+      return { pong: true, pid: process.pid, protocolVersion: PROTOCOL_VERSION };
 
-    case 'status': {
-      const info = browserInfo();
-      const pages = getLivePages();
-      const idleElapsedMs = Date.now() - lastActivityAt;
-      const profileConfig = loadProfileConfigSafe();
-      return {
-        running: true,
-        pid: process.pid,
-        profileName: config.profileName,
-        socket: config.socketPath,
-        profile: config.profileDir,
-        uptimeMs: Date.now() - startedAt,
-        idleTimeoutMs: config.idleMs,
-        idleRemainingMs: watchers.size > 0 ? config.idleMs : Math.max(0, config.idleMs - idleElapsedMs),
-        watchersCount: watchers.size,
-        browserRunning: Boolean(ctx),
-        windowVisible: Boolean(ctx?.__stealth?.windowVisible),
-        config: buildStatusConfigSummary(profileConfig),
-        browser: ctx ? ctx.__stealth : { binary: info.binary, version: info.version, revision: info.revision, mode: 'sleeping' },
-        tabsCount: pages.length,
-        activeUrl: activePage && !activePage.isClosed() ? activePage.url() : null,
-      };
-    }
+    case 'status':
+      return buildStatusSnapshot();
 
     case 'start': {
       if (params.idleMs && Number.isFinite(Number(params.idleMs)) && Number(params.idleMs) > 0) {
         config.idleMs = Number(params.idleMs);
         resetIdleTimer();
+      }
+      if (params.maxActiveTabs !== undefined) {
+        config.maxActiveTabs = clampMaxActiveTabs(params.maxActiveTabs);
+        tabManager.setMaxActiveTabs(config.maxActiveTabs);
       }
       await ensureBrowser(params);
       const page = await ensureActivePage();
@@ -673,6 +970,7 @@ async function handleCommand(cmd, params = {}) {
         started: true,
         pid: process.pid,
         profileName: config.profileName,
+        maxActiveTabs: config.maxActiveTabs,
         browser: ctx.__stealth,
         url: page.url(),
       };
@@ -681,15 +979,119 @@ async function handleCommand(cmd, params = {}) {
     case 'show': {
       await ensureBrowser();
       const page = await ensureActivePage();
+      const { showBrowserWindow } = await loadBrowserModule();
       const res = await showBrowserWindow(ctx, { ...params, page });
-      return { profileName: config.profileName, ...res };
+      takeoverActive = true;
+      pauseIdleTimer();
+      broadcastEvent('takeover.changed', {
+        takeoverActive: true,
+        windowVisible: true,
+        caller: callerMeta,
+      });
+      broadcastEvent('display.changed', {
+        browserRunning: true,
+        displayId: ctx.__stealth?.vdisplay?.displayId ?? null,
+        vdisplay: ctx.__stealth?.vdisplay ?? null,
+        windowVisible: true,
+        browserPid: ctx.__stealth?.pid ?? null,
+        browserExe: ctx.__stealth?.binary ?? null,
+        browserGeneration: ctx.__stealth?.generation ?? null,
+      });
+      return { profileName: config.profileName, takeoverActive: true, ...res };
     }
 
     case 'hide': {
       await ensureBrowser();
       await ensureActivePage();
+      const { hideBrowserWindow } = await loadBrowserModule();
       const res = await hideBrowserWindow(ctx);
-      return { profileName: config.profileName, ...res };
+      takeoverActive = false;
+      resetIdleTimer();
+      broadcastEvent('takeover.changed', {
+        takeoverActive: false,
+        windowVisible: false,
+        caller: callerMeta,
+      });
+      broadcastEvent('display.changed', {
+        browserRunning: true,
+        displayId: ctx.__stealth?.vdisplay?.displayId ?? null,
+        vdisplay: ctx.__stealth?.vdisplay ?? null,
+        windowVisible: false,
+        browserPid: ctx.__stealth?.pid ?? null,
+        browserExe: ctx.__stealth?.binary ?? null,
+        browserGeneration: ctx.__stealth?.generation ?? null,
+      });
+      return { profileName: config.profileName, takeoverActive: false, ...res };
+    }
+
+    case 'open-external': {
+      const rawUrl = typeof params.url === 'string' ? params.url.trim() : '';
+      if (!rawUrl) throw new Error('Missing required "url"');
+      const normalizedUrl = /^[a-zA-Z][a-zA-Z\d+.-]*:/.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
+      let parsedUrl;
+      try {
+        parsedUrl = new URL(normalizedUrl);
+      } catch (err) {
+        throw new Error(`Invalid external URL "${rawUrl}": ${err.message}`);
+      }
+      if (!EXTERNAL_URL_PROTOCOLS.has(parsedUrl.protocol)) {
+        throw new Error(`Unsupported external URL scheme "${parsedUrl.protocol}": only http, https, and file are allowed.`);
+      }
+
+      await ensureBrowser();
+      await tabManager.openNewTab({ url: 'about:blank', background: false, activate: true });
+      const page = tabManager.getActivePage() || await ensureActivePage();
+      let navError = null;
+      try {
+        await page.goto(normalizedUrl, {
+          waitUntil: params.waitUntil || 'commit',
+          timeout: Number(params.timeout) || 20000,
+        });
+      } catch (err) {
+        navError = err;
+      }
+      notifyWatchersNavigated(page);
+
+      if (ctx.__stealth?.vdisplay) {
+        const { showBrowserWindow } = await loadBrowserModule();
+        const res = await showBrowserWindow(ctx, { page });
+        takeoverActive = true;
+        pauseIdleTimer();
+        broadcastEvent('takeover.changed', {
+          takeoverActive: true,
+          windowVisible: true,
+          caller: callerMeta,
+        });
+        broadcastEvent('display.changed', {
+          browserRunning: true,
+          displayId: ctx.__stealth?.vdisplay?.displayId ?? null,
+          vdisplay: ctx.__stealth?.vdisplay ?? null,
+          windowVisible: true,
+          browserPid: ctx.__stealth?.pid ?? null,
+          browserExe: ctx.__stealth?.binary ?? null,
+          browserGeneration: ctx.__stealth?.generation ?? null,
+        });
+        return {
+          openedExternal: true,
+          profileName: config.profileName,
+          url: page.url(),
+          title: await page.title().catch(() => ''),
+          takeoverActive: true,
+          ...(navError ? { navigationWarning: navError.message } : {}),
+          ...res,
+        };
+      }
+
+      await page.bringToFront().catch(() => {});
+      return {
+        openedExternal: true,
+        profileName: config.profileName,
+        url: page.url(),
+        title: await page.title().catch(() => ''),
+        takeoverActive,
+        visible: true,
+        ...(navError ? { navigationWarning: navError.message } : {}),
+      };
     }
 
     case 'stop': {
@@ -702,64 +1104,47 @@ async function handleCommand(cmd, params = {}) {
 
     case 'tabs': {
       await ensureBrowser();
-      return { tabs: await listTabs() };
+      const tabs = await tabManager.listTabs();
+      return { tabs, ...tabManager.getCounts() };
     }
 
     case 'new-tab': {
       await ensureBrowser();
       const url = typeof params.url === 'string' && params.url.trim() ? params.url.trim() : 'about:blank';
-      const background = params.background !== false;
-      let page;
-      if (background) {
-        // CDP Target.createTarget({ background: true }) — never steals focus. The library creates
-        // the tab at about:blank, applies the UA-CH override, then navigates.
-        page = await createBackgroundTab(ctx, url);
-      } else {
-        page = await ctx.newPage();
-        if (url !== 'about:blank') {
-          await page.goto(url, { waitUntil: params.waitUntil || 'domcontentloaded' });
-        }
-      }
-      if (params.activate !== false) {
-        setActivePage(page);
-      }
-      const pages = getLivePages();
-      return {
-        index: pages.indexOf(page),
-        url: page.url(),
-        title: await page.title().catch(() => ''),
-        background,
-      };
+      return tabManager.openNewTab({
+        url,
+        background: params.background !== false,
+        activate: params.activate !== false,
+        waitUntil: params.waitUntil || 'domcontentloaded',
+      });
     }
 
     case 'switch': {
       await ensureBrowser();
-      const pages = getLivePages();
-      if (pages.length === 0) throw new Error('No open tabs');
-      const idx = resolveTabIndex(pages, params.index);
-      setActivePage(pages[idx]);
-      if (params.bringToFront) {
-        await activePage.bringToFront().catch(() => {});
-      }
-      return {
-        index: idx,
-        url: activePage.url(),
-        title: await activePage.title().catch(() => ''),
-      };
+      return tabManager.switchTab(params.index, { bringToFront: Boolean(params.bringToFront) });
     }
 
     case 'close-tab': {
       await ensureBrowser();
-      const pages = getLivePages();
-      if (pages.length === 0) return { closed: false, remaining: 0 };
-      const idx = resolveTabIndex(pages, params.index);
-      const target = pages[idx];
-      await target.close();
-      const remaining = getLivePages();
-      if (activePage === target || !activePage || activePage.isClosed()) {
-        setActivePage(remaining[Math.min(idx, remaining.length - 1)] || null);
-      }
-      return { closed: true, remaining: remaining.length };
+      return tabManager.closeTab(params.index);
+    }
+
+    case 'trim': {
+      await ensureBrowser();
+      return tabManager.trim({
+        keep: params.keep !== undefined ? Number(params.keep) : 1,
+        force: Boolean(params.force),
+      });
+    }
+
+    case 'pin': {
+      await ensureBrowser();
+      return tabManager.pinTab(params.index, true);
+    }
+
+    case 'unpin': {
+      await ensureBrowser();
+      return tabManager.pinTab(params.index, false);
     }
 
     case 'open':
@@ -904,7 +1289,7 @@ async function handleCommand(cmd, params = {}) {
       const page = await ensureActivePage();
       const outPath = params.path
         ? path.resolve(params.cwd || process.cwd(), params.path)
-        : path.join(RUNTIME_DIR, `screenshot-${Date.now()}.png`);
+        : path.join(ensureSecureDir(SCREENSHOTS_DIR), `screenshot-${Date.now()}.png`);
       fs.mkdirSync(path.dirname(outPath), { recursive: true });
       await page.screenshot({ path: outPath, fullPage: Boolean(params.fullPage) });
       return { path: outPath, fullPage: Boolean(params.fullPage) };
@@ -914,6 +1299,64 @@ async function handleCommand(cmd, params = {}) {
       await ensureBrowser();
       const urls = Array.isArray(params.urls) && params.urls.length ? params.urls : undefined;
       return { cookies: await ctx.cookies(urls) };
+    }
+
+    case 'login': {
+      const page = await ensureActivePage();
+      const { performSmartLogin } = await loadLoginModule();
+      const res = await performSmartLogin(page, {
+        user: params.user,
+        pass: params.pass,
+        totp: params.totp,
+        totpSecret: params.totpSecret,
+        save: Boolean(params.save),
+        useVault: params.useVault !== false,
+        usePasskey: params.usePasskey !== false,
+        userSelector: params.userSelector,
+        passSelector: params.passSelector,
+        totpSelector: params.totpSelector,
+        submitSelector: params.submitSelector,
+        timeoutMs: params.timeout !== undefined ? Number(params.timeout) : undefined,
+      });
+
+      if (
+        params.autoShow !== false
+        && ['needs_human', 'needs_passkey', 'needs_2fa'].includes(res.stage)
+        && ctx.__stealth?.vdisplay
+      ) {
+        const { showBrowserWindow } = await loadBrowserModule();
+        await showBrowserWindow(ctx, { page });
+        takeoverActive = true;
+        pauseIdleTimer();
+        broadcastEvent('takeover.changed', {
+          takeoverActive: true,
+          windowVisible: true,
+          caller: callerMeta,
+        });
+        broadcastEvent('display.changed', {
+          browserRunning: true,
+          displayId: ctx.__stealth?.vdisplay?.displayId ?? null,
+          vdisplay: ctx.__stealth?.vdisplay ?? null,
+          windowVisible: true,
+          browserPid: ctx.__stealth?.pid ?? null,
+          browserExe: ctx.__stealth?.binary ?? null,
+          browserGeneration: ctx.__stealth?.generation ?? null,
+        });
+        notifyHumanInputNeeded(config.profileName, res.stage, res.domain);
+        return { ...res, autoShown: true, takeoverActive: true };
+      }
+
+      return { ...res, autoShown: false };
+    }
+
+    case 'passkey-enroll': {
+      const page = await ensureActivePage();
+      const { enrollSoftwarePasskey } = await loadPasskeyModule();
+      const record = await enrollSoftwarePasskey(page, {
+        rpId: params.rpId,
+        timeoutMs: Number(params.timeout) || 90000,
+      });
+      return { enrolled: true, passkey: record };
     }
 
     default:
@@ -926,9 +1369,12 @@ async function shutdown(reason = 'signal') {
   shuttingDown = true;
   pauseIdleTimer();
 
-  // Notify and detach all streaming watchers before closing the server and browser.
+  // Notify and detach all streaming watchers and passive subscribers before closing.
   const watcherCloseJobs = [...watchers].map((w) => w.close({ sendEndReason: 'daemon-stopped' }).catch(() => {}));
   await Promise.allSettled(watcherCloseJobs);
+  for (const sub of [...subscribers]) {
+    sub.close({ sendEndReason: 'daemon-stopped' });
+  }
 
   for (const sock of activeSockets) {
     try { sock.end(); } catch { /* ignore */ }
@@ -947,16 +1393,51 @@ async function shutdown(reason = 'signal') {
   activeSockets.clear();
 
   if (ctx) {
+    tabManager.setShuttingDown(true);
+    if (reason === 'idle-timeout') {
+      await tabManager.saveSession(config.sessionPath).catch(() => {});
+    } else {
+      try { fs.rmSync(config.sessionPath, { force: true }); } catch { /* ignore */ }
+    }
+    const { closeBrowserGracefully } = await loadBrowserModule();
     await closeBrowserGracefully(ctx).catch(() => {});
+    tabManager.detachContext();
     ctx = null;
     activePage = null;
+  } else if (reason !== 'idle-timeout') {
+    try { fs.rmSync(config.sessionPath, { force: true }); } catch { /* ignore */ }
   }
 
   try { fs.rmSync(config.socketPath, { force: true }); } catch { /* ignore */ }
   try { fs.rmSync(config.pidPath, { force: true }); } catch { /* ignore */ }
+  await daemonLease?.release().catch(() => {});
+  daemonLease = null;
 
   void reason;
   process.exit(0);
+}
+
+function canConnectSocket(socketPath, timeoutMs = 1000) {
+  if (!socketPath || !fs.existsSync(socketPath)) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const sock = net.createConnection(socketPath);
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      try { sock.destroy(); } catch { /* ignore */ }
+      resolve(ok);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    sock.once('connect', () => {
+      clearTimeout(timer);
+      finish(true);
+    });
+    sock.once('error', () => {
+      clearTimeout(timer);
+      finish(false);
+    });
+  });
 }
 
 function cleanupStaleSocket(socketPath) {
@@ -968,9 +1449,99 @@ function cleanupStaleSocket(socketPath) {
   }
 }
 
+async function executeTrackedCommand(req) {
+  const cmd = req.cmd;
+  const params = req.params || {};
+  const callerMeta = sanitizeCallerMeta(req.meta);
+
+  if (PASSIVE_COMMANDS.has(cmd)) {
+    return handleCommand(cmd, params, callerMeta);
+  }
+
+  const requestId = req.id !== undefined && req.id !== null ? String(req.id) : `r-${reqSeq++}`;
+  const reqKey = `${requestId}:${reqSeq++}`;
+  const summary = sanitizeCommandSummary(cmd, params);
+  const started = Date.now();
+
+  if (callerMeta) {
+    lastCaller = { ...callerMeta, cmd, summary, ts: started };
+  }
+
+  const activeEntry = {
+    requestId,
+    cmd,
+    summary,
+    caller: callerMeta,
+    startedAt: started,
+  };
+  activeRequests.set(reqKey, activeEntry);
+  pauseIdleTimer();
+  broadcastEvent('activity.start', activeEntry);
+
+  try {
+    const data = await handleCommand(cmd, params, callerMeta);
+    const finished = Date.now();
+    const record = {
+      requestId,
+      cmd,
+      summary,
+      caller: callerMeta,
+      ok: true,
+      startedAt: started,
+      endedAt: finished,
+      durationMs: finished - started,
+    };
+    activeRequests.delete(reqKey);
+    recordActivityEnd(record);
+    broadcastEvent('activity.end', record);
+    return data;
+  } catch (err) {
+    const finished = Date.now();
+    const record = {
+      requestId,
+      cmd,
+      summary,
+      caller: callerMeta,
+      ok: false,
+      errorCategory: categorizeError(err),
+      startedAt: started,
+      endedAt: finished,
+      durationMs: finished - started,
+    };
+    activeRequests.delete(reqKey);
+    recordActivityEnd(record);
+    broadcastEvent('activity.end', record);
+    throw err;
+  } finally {
+    activeRequests.delete(reqKey);
+    if (!shuttingDown && cmd !== 'stop') {
+      resetIdleTimer();
+    }
+  }
+}
+
 async function main() {
-  fs.mkdirSync(path.dirname(config.socketPath), { recursive: true });
-  fs.mkdirSync(path.dirname(config.pidPath), { recursive: true });
+  ensureSecureDir(path.dirname(config.socketPath));
+  ensureSecureDir(path.dirname(config.pidPath));
+  ensureSecureDir(path.dirname(config.daemonLockPath));
+
+  if (await canConnectSocket(config.socketPath)) {
+    process.exit(0);
+  }
+  try {
+    daemonLease = await acquireProfileLease(config.daemonLockPath, { timeoutMs: 10000 });
+  } catch (err) {
+    if (await canConnectSocket(config.socketPath)) {
+      process.exit(0);
+    }
+    throw err;
+  }
+  if (await canConnectSocket(config.socketPath)) {
+    await daemonLease?.release().catch(() => {});
+    daemonLease = null;
+    process.exit(0);
+  }
+
   cleanupStaleSocket(config.socketPath);
 
   server = net.createServer((conn) => {
@@ -978,21 +1549,28 @@ async function main() {
     conn.setEncoding('utf8');
     let buf = '';
     let watcher = null;
+    let subscriber = null;
 
-    const cleanupWatcher = () => {
-      if (!watcher) return;
-      const w = watcher;
-      watcher = null;
-      w.close().catch(() => {});
+    const cleanupStreams = () => {
+      if (watcher) {
+        const w = watcher;
+        watcher = null;
+        w.close().catch(() => {});
+      }
+      if (subscriber) {
+        const s = subscriber;
+        subscriber = null;
+        s.close();
+      }
     };
 
     conn.on('error', () => {
-      cleanupWatcher();
+      cleanupStreams();
     });
 
     conn.once('close', () => {
       activeSockets.delete(conn);
-      cleanupWatcher();
+      cleanupStreams();
     });
 
     conn.on('data', (chunk) => {
@@ -1011,7 +1589,7 @@ async function main() {
         try {
           req = JSON.parse(line);
         } catch (err) {
-          if (!watcher && !conn.destroyed) {
+          if (!watcher && !subscriber && !conn.destroyed) {
             conn.write(`${JSON.stringify({ ok: false, error: `Invalid JSON: ${err.message}` })}\n`);
           }
           continue;
@@ -1022,6 +1600,33 @@ async function main() {
           if (req && req.type === 'resize') {
             watcher.handleResize(req.maxWidth, req.maxHeight).catch(() => {});
           }
+          continue;
+        }
+
+        // Passive subscription connections ignore subsequent frames.
+        if (subscriber) {
+          continue;
+        }
+
+        // Upgrade connection into a passive read-only status/event stream (never starts Chrome or resets idle).
+        if (req && req.cmd === 'subscribe') {
+          if (shuttingDown) {
+            if (!conn.destroyed) {
+              conn.write(`${JSON.stringify({ id: req.id ?? null, ok: false, error: 'Daemon is shutting down' })}\n`);
+            }
+            continue;
+          }
+          subscriber = new SubscribeClient(conn);
+          subscribers.add(subscriber);
+          subscriber.send({
+            id: req.id ?? null,
+            ok: true,
+            data: {
+              subscribed: true,
+              protocolVersion: PROTOCOL_VERSION,
+              snapshot: buildStatusSnapshot(),
+            },
+          });
           continue;
         }
 
@@ -1045,7 +1650,7 @@ async function main() {
           continue;
         }
 
-        handleCommand(req.cmd, req.params || {})
+        executeTrackedCommand(req)
           .then((data) => {
             if (!conn.destroyed) {
               conn.write(`${JSON.stringify({ id: req.id ?? null, ok: true, data })}\n`);

@@ -2,26 +2,37 @@
 //
 // Isolation architecture (deliberately NO L3 hardware fingerprint spoofing/noise):
 //   * L1 (State & process isolation):
-//       runtime/profiles/<name>/
-//         profile.json    — L2 config & metadata
-//         user-data/      — Isolated Chromium user-data-dir (cookies, logins, storage, cache)
-//         daemon.sock     — Per-profile Unix domain socket
-//         daemon.pid      — Per-profile daemon PID file
-//         daemon.log      — Per-profile daemon log file
+//       profiles/<name>/
+//         profile.json      — L2 config & metadata
+//         user-data-chrome/ — Isolated Chrome user-data-dir (Keychain-backed Passkeys/cookies/storage)
+//         daemon.sock       — Per-profile Unix domain socket
+//         daemon.pid        — Per-profile daemon PID file
+//         daemon.log        — Per-profile daemon log file
 //       Plus a deterministic non-zero CGVirtualDisplay serial number per profile so multiple
 //       profiles can run concurrently on distinct macOS offscreen virtual displays.
 //   * L2 (Playwright-native environment configuration):
 //       proxy, timezoneId, locale, windowSize (plus human-readable notes).
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  RUNTIME_DIR,
   PROFILES_DIR,
   ACTIVE_PROFILE_FILE,
-  LEGACY_PROFILE_DIR,
-  DAEMON_PID,
+  STATE_ROOT,
+  ensureSecureDir,
+  isSubPath,
+  socketPathForProfile,
 } from './runtime.mjs';
+import {
+  resolveDownloadDir,
+  validatePrefsObject,
+  applyManagedPreferences,
+  parseThemeColorHex,
+} from './chrome-prefs.mjs';
+import { excludeFromTimeMachine } from './engine-guard.mjs';
+
+export { parseThemeColorHex };
 
 export const DEFAULT_PROFILE_NAME = 'default';
 
@@ -58,34 +69,6 @@ function safeDecodeURIComponent(str) {
   }
 }
 
-function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err?.code === 'EPERM';
-  }
-}
-
-function isLegacyDaemonRunning(legacyDir, legacyPidPath) {
-  if (legacyPidPath && fs.existsSync(legacyPidPath)) {
-    try {
-      const pid = Number.parseInt(fs.readFileSync(legacyPidPath, 'utf8').trim(), 10);
-      if (isPidAlive(pid)) return true;
-    } catch { /* ignore unreadable pid file */ }
-  }
-  if (legacyDir) {
-    // On macOS/Linux, Chromium stores a SingletonLock symlink pointing to "<hostname>-<pid>".
-    try {
-      const target = fs.readlinkSync(path.join(legacyDir, 'SingletonLock'));
-      const m = target.match(/-(\d+)$/);
-      if (m && isPidAlive(Number.parseInt(m[1], 10))) return true;
-    } catch { /* no lock or not a symlink */ }
-  }
-  return false;
-}
-
 /**
  * Validate a profile slug. Must start with alphanumeric, contain only [a-zA-Z0-9._-],
  * be 1..48 chars long, and avoid path traversal, spaces, or reserved OS device names.
@@ -94,11 +77,11 @@ export function validateProfileName(name) {
   if (typeof name !== 'string' || name.length === 0) {
     throw new Error('Profile name must be a non-empty string.');
   }
-  if (name.includes('\0') || name.includes('/') || name.includes('\\') || /\s/.test(name)) {
+  if (/[\x00-\x1f\x7f]/.test(name) || name.includes('/') || name.includes('\\') || /\s/.test(name)) {
     throw new Error(`Invalid profile name "${name}": must not contain path separators, whitespace, or control characters.`);
   }
-  if (name.includes('..') || name.endsWith('.')) {
-    throw new Error(`Invalid profile name "${name}": must not contain ".." or end with ".".`);
+  if (name === '.' || name === '..' || name.includes('..') || name.endsWith('.')) {
+    throw new Error(`Invalid profile name "${name}": must not be "." or "..", contain "..", or end with ".".`);
   }
   if (!PROFILE_NAME_RE.test(name)) {
     throw new Error(
@@ -109,6 +92,95 @@ export function validateProfileName(name) {
     throw new Error(`Invalid profile name "${name}": reserved system name.`);
   }
   return name;
+}
+
+function canonicalPath(targetPath) {
+  const resolved = path.resolve(targetPath);
+  const suffix = [];
+  let cur = resolved;
+  while (cur !== path.dirname(cur)) {
+    try {
+      const real = fs.realpathSync(cur);
+      return suffix.length ? path.join(real, ...suffix.reverse()) : real;
+    } catch {
+      suffix.push(path.basename(cur));
+      cur = path.dirname(cur);
+    }
+  }
+  return resolved;
+}
+
+function assertPathInsideDir(targetPath, baseDir, label) {
+  const resolvedTarget = path.resolve(targetPath);
+  const resolvedBase = path.resolve(baseDir);
+  if (!isSubPath(resolvedTarget, resolvedBase)) {
+    throw new Error(`Unsafe profile ${label} path "${resolvedTarget}": escapes "${resolvedBase}".`);
+  }
+  try {
+    const st = fs.lstatSync(resolvedTarget);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Unsafe profile ${label} path "${resolvedTarget}": symlinks are forbidden.`);
+    }
+  } catch (err) {
+    if (err?.code !== 'ENOENT') {
+      throw err;
+    }
+  }
+  const canonicalTarget = canonicalPath(resolvedTarget);
+  const canonicalBase = canonicalPath(resolvedBase);
+  if (!isSubPath(canonicalTarget, canonicalBase)) {
+    throw new Error(
+      `Unsafe profile ${label} path "${resolvedTarget}" -> "${canonicalTarget}": escapes "${canonicalBase}".`,
+    );
+  }
+  return resolvedTarget;
+}
+
+function safeExcludeFromTimeMachine(targetPath) {
+  if (!targetPath) return false;
+  try {
+    return Boolean(excludeFromTimeMachine(targetPath));
+  } catch {
+    return false;
+  }
+}
+
+function excludeProfileCachesFromTimeMachine(paths) {
+  const requiredCacheDirs = [
+    paths.crashpadDir,
+    path.join(paths.userDataDir, 'Default', 'Cache'),
+    path.join(paths.userDataDir, 'Default', 'Code Cache'),
+    path.join(paths.userDataDir, 'Default', 'GPUCache'),
+    path.join(paths.userDataDir, 'ShaderCache'),
+    path.join(paths.userDataDir, 'GrShaderCache'),
+  ];
+  for (const dirPath of requiredCacheDirs) {
+    ensureSecureDir(dirPath);
+    safeExcludeFromTimeMachine(dirPath);
+  }
+
+  const optionalExistingCacheDirs = [
+    path.join(paths.userDataDir, 'Default', 'DawnGraphiteCache'),
+    path.join(paths.userDataDir, 'Default', 'DawnWebGPUCache'),
+    path.join(paths.userDataDir, 'GraphiteDawnCache'),
+    path.join(paths.userDataDir, 'GPUPersistentCache'),
+  ];
+  for (const dirPath of optionalExistingCacheDirs) {
+    if (fs.existsSync(dirPath)) {
+      safeExcludeFromTimeMachine(dirPath);
+    }
+  }
+}
+
+function ensureCustomDownloadDirIfSet(customDir) {
+  if (!customDir) return;
+  const resolved = path.resolve(customDir);
+  const resolvedState = path.resolve(STATE_ROOT);
+  if (resolved === resolvedState || isSubPath(resolved, resolvedState)) {
+    ensureSecureDir(resolved);
+  } else {
+    fs.mkdirSync(resolved, { recursive: true });
+  }
 }
 
 function isValidProfileName(name) {
@@ -286,22 +358,45 @@ function normalizeProxyString(proxyStr) {
   return proxyStr.trim();
 }
 
-/**
- * Derive a deterministic non-zero 32-bit uint (1..0xffffff) for a profile name so each profile
- * spawns its own distinct macOS CGVirtualDisplay without serial collisions.
- * The "default" profile always maps to serial 1.
- */
-export function profileSerialForName(name) {
-  const validName = validateProfileName(name);
-  if (validName === DEFAULT_PROFILE_NAME) return 1;
+function normalizePrefsField(prefs) {
+  if (prefs === null || prefs === undefined) return null;
+  const validated = validatePrefsObject(prefs);
+  return Object.keys(validated).length > 0 ? validated : null;
+}
 
-  // 32-bit FNV-1a hash folded into [2, 0xffffff] so 0 is never used and 1 is reserved for "default".
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < validName.length; i++) {
-    hash ^= validName.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193) >>> 0;
+function isUserDataInUse(userDataDir) {
+  try {
+    const linkTarget = fs.readlinkSync(path.join(userDataDir, 'SingletonLock'));
+    const match = linkTarget.match(/-(\d+)$/);
+    if (!match) return false;
+    const pid = Number.parseInt(match[1], 10);
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      return err?.code === 'EPERM';
+    }
+  } catch {
+    return false;
   }
-  return (hash % 0xfffffe) + 2;
+}
+
+/**
+ * Derive a deterministic non-zero 32-bit uint (2..0xffffffff) namespaced by (stateRoot, name)
+ * so dev, packaged, and custom SB_HOME profiles never collide on macOS CGVirtualDisplay serials.
+ * Serial 1 remains reserved for un-namespaced direct virtual-display sessions.
+ */
+export function profileSerialForName(name, stateRoot = STATE_ROOT) {
+  const validName = validateProfileName(name);
+  if (typeof stateRoot !== 'string' || !stateRoot.trim() || stateRoot.includes('\0')) {
+    throw new Error('stateRoot must be a non-empty path without NUL bytes.');
+  }
+  const canonicalRoot = canonicalPath(stateRoot.trim());
+  const digest = crypto.createHash('sha256')
+    .update(`${canonicalRoot}\0${validName}`)
+    .digest();
+  return (digest.readUInt32BE(0) % 0xfffffffe) + 2;
 }
 
 /**
@@ -339,7 +434,7 @@ export function setActiveProfileName(name) {
   } else if (!profileExists(validName)) {
     throw new Error(`Profile "${validName}" does not exist. Run "sb profile create ${validName}" first.`);
   }
-  fs.mkdirSync(path.dirname(ACTIVE_PROFILE_FILE), { recursive: true });
+  ensureSecureDir(path.dirname(ACTIVE_PROFILE_FILE));
   fs.writeFileSync(ACTIVE_PROFILE_FILE, `${validName}\n`, 'utf8');
   return validName;
 }
@@ -357,7 +452,8 @@ export function setActiveProfileName(name) {
 export function resolveProfilePaths(name) {
   const explicitName = name !== undefined && name !== null;
   const resolvedName = explicitName ? validateProfileName(name) : getActiveProfileName();
-  const dir = path.join(PROFILES_DIR, resolvedName);
+  const profilesRoot = path.resolve(PROFILES_DIR);
+  const dir = assertPathInsideDir(path.join(profilesRoot, resolvedName), profilesRoot, 'dir');
 
   const hasLegacyProfileOverride = !explicitName
     && !process.env.SB_PROFILE_NAME?.trim()
@@ -365,25 +461,50 @@ export function resolveProfilePaths(name) {
 
   const userDataDir = hasLegacyProfileOverride
     ? path.resolve(process.env.SB_PROFILE)
-    : path.join(dir, 'user-data');
+    : assertPathInsideDir(path.join(dir, 'user-data-chrome'), profilesRoot, 'userDataDir');
+  if (!hasLegacyProfileOverride) {
+    assertPathInsideDir(userDataDir, dir, 'userDataDir');
+  }
 
-  const socketPath = !explicitName && process.env.SB_SOCKET?.trim()
+  const hasCustomSocket = !explicitName && Boolean(process.env.SB_SOCKET?.trim());
+  const socketPath = hasCustomSocket
     ? path.resolve(process.env.SB_SOCKET)
-    : path.join(dir, 'daemon.sock');
+    : socketPathForProfile(resolvedName);
+  if (!hasCustomSocket && isSubPath(socketPath, profilesRoot)) {
+    assertPathInsideDir(socketPath, dir, 'socketPath');
+  }
 
-  const pidPath = !explicitName && process.env.SB_PID_FILE?.trim()
+  const hasCustomPid = !explicitName && Boolean(process.env.SB_PID_FILE?.trim());
+  const pidPath = hasCustomPid
     ? path.resolve(process.env.SB_PID_FILE)
-    : path.join(dir, 'daemon.pid');
+    : assertPathInsideDir(path.join(dir, 'daemon.pid'), dir, 'pidPath');
+
+  const configPath = assertPathInsideDir(path.join(dir, 'profile.json'), dir, 'configPath');
+  const legacyUserDataDir = assertPathInsideDir(path.join(dir, 'user-data'), dir, 'legacyUserDataDir');
+  const downloadsDir = assertPathInsideDir(path.join(dir, 'downloads'), dir, 'downloadsDir');
+  const crashpadDir = assertPathInsideDir(path.join(dir, 'crashpad'), dir, 'crashpadDir');
+  const lockPath = assertPathInsideDir(path.join(dir, '.profile.lock'), dir, 'lockPath');
+  const sessionPath = assertPathInsideDir(path.join(dir, 'session-tabs.json'), dir, 'sessionPath');
+  const localStatePath = hasLegacyProfileOverride
+    ? path.join(userDataDir, 'Local State')
+    : assertPathInsideDir(path.join(userDataDir, 'Local State'), dir, 'localStatePath');
+  const logPath = assertPathInsideDir(path.join(dir, 'daemon.log'), dir, 'logPath');
 
   return {
     name: resolvedName,
     dir,
-    configPath: path.join(dir, 'profile.json'),
+    configPath,
     userDataDir,
+    legacyUserDataDir,
+    downloadsDir,
+    crashpadDir,
+    lockPath,
+    sessionPath,
+    localStatePath,
     socketPath,
     pidPath,
-    logPath: path.join(dir, 'daemon.log'),
-    serial: profileSerialForName(resolvedName),
+    logPath,
+    serial: profileSerialForName(resolvedName, STATE_ROOT),
   };
 }
 
@@ -391,11 +512,15 @@ function buildConfigRecord(name, fields = {}, existing = null) {
   const now = new Date().toISOString();
   return {
     version: PROFILE_CONFIG_VERSION,
+    engine: 'chrome',
     name,
     proxy: fields.proxy ?? null,
     timezoneId: fields.timezoneId ?? null,
     locale: fields.locale ?? null,
     windowSize: fields.windowSize ?? null,
+    downloadDir: fields.downloadDir ?? null,
+    themeColor: fields.themeColor ?? null,
+    prefs: fields.prefs ?? null,
     notes: fields.notes ?? null,
     createdAt: existing?.createdAt || now,
     updatedAt: now,
@@ -404,15 +529,40 @@ function buildConfigRecord(name, fields = {}, existing = null) {
 
 function hydrateConfig(raw, fallbackName) {
   const proxy = typeof raw?.proxy === 'string' && raw.proxy.trim() ? raw.proxy.trim() : null;
+  let downloadDir = null;
+  try {
+    downloadDir = resolveDownloadDir(raw?.downloadDir ?? null);
+  } catch {
+    downloadDir = null;
+  }
+  let themeColor = null;
+  try {
+    themeColor = parseThemeColorHex(raw?.themeColor ?? null);
+  } catch {
+    themeColor = null;
+  }
+  let prefs = null;
+  try {
+    if (raw?.prefs && isPlainObject(raw.prefs)) {
+      const validated = validatePrefsObject(raw.prefs);
+      prefs = Object.keys(validated).length > 0 ? validated : null;
+    }
+  } catch {
+    prefs = null;
+  }
   const now = new Date().toISOString();
   return {
     version: Number.isInteger(raw?.version) ? raw.version : PROFILE_CONFIG_VERSION,
+    engine: typeof raw?.engine === 'string' && raw.engine ? raw.engine : 'chrome',
     name: typeof raw?.name === 'string' && raw.name ? raw.name : fallbackName,
     proxy,
     proxyRedacted: redactProxy(proxy),
     timezoneId: typeof raw?.timezoneId === 'string' && raw.timezoneId.trim() ? raw.timezoneId.trim() : null,
     locale: typeof raw?.locale === 'string' && raw.locale.trim() ? raw.locale.trim() : null,
     windowSize: typeof raw?.windowSize === 'string' && raw.windowSize.trim() ? raw.windowSize.trim() : null,
+    downloadDir,
+    themeColor,
+    prefs,
     notes: typeof raw?.notes === 'string' && raw.notes.trim() ? raw.notes.trim() : null,
     createdAt: typeof raw?.createdAt === 'string' && raw.createdAt ? raw.createdAt : now,
     updatedAt: typeof raw?.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : now,
@@ -420,7 +570,7 @@ function hydrateConfig(raw, fallbackName) {
 }
 
 function writeProfileConfigFile(configPath, record) {
-  fs.mkdirSync(path.dirname(configPath), { recursive: true });
+  ensureSecureDir(path.dirname(configPath));
   const serialized = `${JSON.stringify(record, null, 2)}\n`;
   fs.writeFileSync(configPath, serialized, { encoding: 'utf8', mode: 0o600 });
 }
@@ -448,52 +598,39 @@ export function profileExists(name) {
 }
 
 /**
- * Ensure the "default" profile directory, user-data/, and profile.json exist.
+ * Ensure the "default" profile directory, user-data-chrome/, and profile.json exist.
  *
- * Legacy migration: if legacy `runtime/profile/` exists with files while
- * `runtime/profiles/default/user-data/` does not exist yet — and no legacy daemon or Chrome
- * instance is running against it — gracefully move `runtime/profile/` to
- * `runtime/profiles/default/user-data/` so existing logins and cookies are preserved.
+ * Deliberately does NOT migrate legacy CfT `runtime/profile/` or `user-data/` directories
+ * because mock-keychain cookies/storage are incompatible with real Keychain-backed Chrome.
  */
-export function ensureDefaultProfile(opts = {}) {
+export function ensureDefaultProfile(_opts = {}) {
   const paths = resolveProfilePaths(DEFAULT_PROFILE_NAME);
-  fs.mkdirSync(paths.dir, { recursive: true });
-
-  if (!fs.existsSync(paths.userDataDir)) {
-    const isDefaultStorage = PROFILES_DIR === path.join(RUNTIME_DIR, 'profiles');
-    const legacyDir = opts.legacyDir !== undefined
-      ? opts.legacyDir
-      : (isDefaultStorage ? LEGACY_PROFILE_DIR : null);
-    const legacyPidPath = opts.legacyPidPath !== undefined ? opts.legacyPidPath : DAEMON_PID;
-
-    if (legacyDir && fs.existsSync(legacyDir)) {
-      try {
-        const st = fs.statSync(legacyDir);
-        const entries = st.isDirectory() ? fs.readdirSync(legacyDir) : [];
-        if (entries.length > 0 && !isLegacyDaemonRunning(legacyDir, legacyPidPath)) {
-          try {
-            fs.renameSync(legacyDir, paths.userDataDir);
-          } catch (err) {
-            if (err?.code === 'EXDEV') {
-              fs.cpSync(legacyDir, paths.userDataDir, { recursive: true, verbatimSymlinks: true });
-              fs.rmSync(legacyDir, { recursive: true, force: true });
-            }
-          }
-        }
-      } catch { /* fall through and create fresh user-data directory */ }
-    }
-    fs.mkdirSync(paths.userDataDir, { recursive: true });
-  }
+  ensureSecureDir(paths.dir);
+  ensureSecureDir(paths.userDataDir);
+  ensureSecureDir(paths.downloadsDir);
+  ensureSecureDir(paths.crashpadDir);
 
   if (!fs.existsSync(paths.configPath)) {
     const record = buildConfigRecord(DEFAULT_PROFILE_NAME);
     writeProfileConfigFile(paths.configPath, record);
   }
 
+  const config = readProfileConfigFile(paths.configPath, DEFAULT_PROFILE_NAME);
+  ensureCustomDownloadDirIfSet(config.downloadDir);
+  const prefsFile = path.join(paths.userDataDir, 'Default', 'Preferences');
+  if (!fs.existsSync(prefsFile) && !isUserDataInUse(paths.userDataDir)) {
+    applyManagedPreferences(paths.userDataDir, {
+      downloadDir: config.downloadDir || paths.downloadsDir,
+      preferences: config.prefs,
+      ...(config.themeColor ? { themeColor: config.themeColor } : {}),
+    });
+  }
+  excludeProfileCachesFromTimeMachine(paths);
+
   return {
     name: DEFAULT_PROFILE_NAME,
     paths,
-    config: readProfileConfigFile(paths.configPath, DEFAULT_PROFILE_NAME),
+    config,
   };
 }
 
@@ -529,7 +666,10 @@ export function ensureProfile(name, opts = {}) {
   }
   if (profileExists(validName)) {
     const paths = resolveProfilePaths(validName);
-    fs.mkdirSync(paths.userDataDir, { recursive: true });
+    ensureSecureDir(paths.userDataDir);
+    ensureSecureDir(paths.downloadsDir);
+    ensureSecureDir(paths.crashpadDir);
+    excludeProfileCachesFromTimeMachine(paths);
     return {
       name: validName,
       paths,
@@ -562,7 +702,7 @@ export function getProfile(name) {
  * Create a new isolated profile with validated L2 settings and an empty Chromium user-data/.
  * Throws if the profile already exists or any L2 option fails validation.
  */
-export function createProfile(name, { proxy, timezoneId, locale, windowSize, notes } = {}) {
+export function createProfile(name, { proxy, timezoneId, locale, windowSize, downloadDir, themeColor, prefs, notes } = {}) {
   const validName = validateProfileName(name);
   if (profileExists(validName)) {
     throw new Error(`Profile "${validName}" already exists.`);
@@ -574,14 +714,27 @@ export function createProfile(name, { proxy, timezoneId, locale, windowSize, not
     timezoneId: validateTimezoneId(timezoneId),
     locale: validateLocale(locale),
     windowSize: parseWindowSizeString(windowSize),
+    downloadDir: resolveDownloadDir(downloadDir),
+    themeColor: parseThemeColorHex(themeColor),
+    prefs: normalizePrefsField(prefs),
     notes: normalizeNotes(notes),
   };
 
   const paths = resolveProfilePaths(validName);
-  fs.mkdirSync(paths.userDataDir, { recursive: true });
+  ensureSecureDir(paths.dir);
+  ensureSecureDir(paths.userDataDir);
+  ensureSecureDir(paths.downloadsDir);
+  ensureSecureDir(paths.crashpadDir);
+  ensureCustomDownloadDirIfSet(validated.downloadDir);
 
   const record = buildConfigRecord(validName, validated);
   writeProfileConfigFile(paths.configPath, record);
+  applyManagedPreferences(paths.userDataDir, {
+    downloadDir: validated.downloadDir || paths.downloadsDir,
+    preferences: validated.prefs,
+    ...(validated.themeColor ? { themeColor: validated.themeColor } : {}),
+  });
+  excludeProfileCachesFromTimeMachine(paths);
 
   return {
     name: validName,
@@ -615,11 +768,30 @@ export function updateProfile(name, patch = {}) {
     timezoneId: has('timezoneId') ? validateTimezoneId(patch.timezoneId) : existing.timezoneId,
     locale: has('locale') ? validateLocale(patch.locale) : existing.locale,
     windowSize: has('windowSize') ? parseWindowSizeString(patch.windowSize) : existing.windowSize,
+    downloadDir: has('downloadDir') ? resolveDownloadDir(patch.downloadDir) : existing.downloadDir,
+    themeColor: has('themeColor') ? parseThemeColorHex(patch.themeColor) : existing.themeColor,
+    prefs: has('prefs') ? normalizePrefsField(patch.prefs) : existing.prefs,
     notes: has('notes') ? normalizeNotes(patch.notes) : existing.notes,
   };
 
+  ensureSecureDir(paths.downloadsDir);
+  ensureSecureDir(paths.crashpadDir);
+  ensureCustomDownloadDirIfSet(updatedFields.downloadDir);
+
   const record = buildConfigRecord(validName, updatedFields, existing);
   writeProfileConfigFile(paths.configPath, record);
+  if (!isUserDataInUse(paths.userDataDir)) {
+    applyManagedPreferences(paths.userDataDir, {
+      downloadDir: updatedFields.downloadDir || paths.downloadsDir,
+      preferences: updatedFields.prefs,
+      ...(has('themeColor')
+        ? { themeColor: updatedFields.themeColor }
+        : updatedFields.themeColor
+          ? { themeColor: updatedFields.themeColor }
+          : {}),
+    });
+  }
+  excludeProfileCachesFromTimeMachine(paths);
 
   return {
     name: validName,
@@ -690,9 +862,12 @@ export function cloneProfile(srcName, dstName) {
 
   const srcPaths = resolveProfilePaths(validSrc);
   const dstPaths = resolveProfilePaths(validDst);
+  if (isUserDataInUse(srcPaths.userDataDir)) {
+    throw new Error(`Cannot clone profile "${validSrc}" while Chromium is running. Stop it first.`);
+  }
   const srcConfig = readProfileConfigFile(srcPaths.configPath, validSrc);
 
-  fs.mkdirSync(dstPaths.dir, { recursive: true });
+  ensureSecureDir(dstPaths.dir);
   try {
     if (fs.existsSync(srcPaths.userDataDir)) {
       fs.cpSync(srcPaths.userDataDir, dstPaths.userDataDir, {
@@ -711,17 +886,30 @@ export function cloneProfile(srcName, dstName) {
         },
       });
     } else {
-      fs.mkdirSync(dstPaths.userDataDir, { recursive: true });
+      ensureSecureDir(dstPaths.userDataDir);
     }
+
+    ensureSecureDir(dstPaths.downloadsDir);
+    ensureSecureDir(dstPaths.crashpadDir);
+    ensureCustomDownloadDirIfSet(srcConfig.downloadDir);
 
     const record = buildConfigRecord(validDst, {
       proxy: srcConfig.proxy,
       timezoneId: srcConfig.timezoneId,
       locale: srcConfig.locale,
       windowSize: srcConfig.windowSize,
+      downloadDir: srcConfig.downloadDir,
+      themeColor: srcConfig.themeColor,
+      prefs: srcConfig.prefs,
       notes: srcConfig.notes,
     });
     writeProfileConfigFile(dstPaths.configPath, record);
+    applyManagedPreferences(dstPaths.userDataDir, {
+      downloadDir: srcConfig.downloadDir || dstPaths.downloadsDir,
+      preferences: srcConfig.prefs,
+      ...(srcConfig.themeColor ? { themeColor: srcConfig.themeColor } : {}),
+    });
+    excludeProfileCachesFromTimeMachine(dstPaths);
 
     return {
       name: validDst,
@@ -742,10 +930,14 @@ export function cloneProfile(srcName, dstName) {
 export function deleteProfile(name, { force = false } = {}) {
   const validName = validateProfileName(name);
   const paths = resolveProfilePaths(validName);
+  assertPathInsideDir(paths.dir, PROFILES_DIR, 'dir');
 
   if (validName === DEFAULT_PROFILE_NAME) {
     if (!force) {
       throw new Error('Refusing to delete the "default" profile. Pass { force: true } to reset it cleanly.');
+    }
+    if (isUserDataInUse(paths.userDataDir)) {
+      throw new Error('Cannot reset the "default" profile while Chromium is running. Stop it first.');
     }
     fs.rmSync(paths.dir, { recursive: true, force: true });
     // Recreate clean default profile without re-migrating legacy runtime/profile.
@@ -759,6 +951,9 @@ export function deleteProfile(name, { force = false } = {}) {
 
   if (!profileExists(validName)) {
     throw new Error(`Profile "${validName}" does not exist.`);
+  }
+  if (isUserDataInUse(paths.userDataDir)) {
+    throw new Error(`Cannot delete profile "${validName}" while Chromium is running. Stop it first.`);
   }
 
   fs.rmSync(paths.dir, { recursive: true, force: true });
@@ -813,6 +1008,10 @@ export function buildLaunchOptionsFromProfile(profileConfig = {}, profileName) {
     contextOptions.locale = locale;
   }
 
+  const paths = resolveProfilePaths(effectiveName);
+  const customDownloadDir = resolveDownloadDir(profileConfig?.downloadDir ?? null);
+  const themeColor = parseThemeColorHex(profileConfig?.themeColor ?? null);
+
   const vdisplayName = effectiveName === DEFAULT_PROFILE_NAME
     ? 'Stealth Virtual Display'
     : `Stealth Virtual Display (${effectiveName})`;
@@ -820,7 +1019,11 @@ export function buildLaunchOptionsFromProfile(profileConfig = {}, profileName) {
   return {
     windowSize,
     vdisplayName,
-    vdisplaySerial: profileSerialForName(effectiveName),
+    vdisplaySerial: profileSerialForName(effectiveName, STATE_ROOT),
+    downloadDir: customDownloadDir || paths.downloadsDir,
+    crashpadDir: paths.crashpadDir,
+    themeColor,
+    preferences: normalizePrefsField(profileConfig?.prefs ?? null),
     contextOptions,
   };
 }

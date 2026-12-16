@@ -1,11 +1,18 @@
 node_modules/
 data/
+dist/
 .DS_Store
 
-# runtime/ is bundled (cft/ + bin/ ship with the package); only transient state and the
-# >100MB CfT Framework binary (hosted in GitHub Releases, auto-fetched via manifest.json) stay ignored
+# runtime/ transient state & externally fetched Chrome kernel stay untracked;
+# browser/kernel/kernel-lock.json IS tracked as the pinned kernel version/digest lock.
+browser/kernel/engine.noindex/
+browser/kernel/manifest.json
+browser/kernel/*.tmp*
+browser/kernel/*.dmg*
+browser/kernel/.install.lock*
 runtime/profile/
 runtime/profile-*/
+runtime/profile-fingerprint-chrome/
 runtime/profiles/
 runtime/active-profile
 runtime/*.log

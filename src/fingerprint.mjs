@@ -1,17 +1,19 @@
-// src/fingerprint.mjs — In-browser fingerprint & automation-detection regression suite.
+// src/fingerprint.mjs — In-browser fingerprint, Passkey & automation-detection regression suite.
 //
-// Runs against the real package launch path (bundled CfT + vdisplay + UA-CH bridge), so it
-// validates kernel-level changes (CfT upgrades, re-signing, arg pruning) end to end.
+// Runs against the real package launch path (bundled genuine Chrome + vdisplay), so it
+// validates kernel-level changes (Chrome upgrades, codesign, arg pruning) end to end.
 //
 // Each check yields { status: 'pass' | 'fail' | 'skip', name, detail }.
 // Remote detector sites that are unreachable are reported as 'skip', NEVER 'fail', so a
 // flaky network cannot be mistaken for a fingerprint regression.
 
+import path from 'node:path';
 import { launch, closeBrowserGracefully } from '../index.mjs';
-import { DEFAULT_PROFILE_DIR } from './runtime.mjs';
+import { STATE_ROOT, DEFAULT_PROFILE_DIR } from './runtime.mjs';
+import { profileSerialForName } from './profiles.mjs';
 
-const SITE_TIMEOUT_MS = 12000; // per-site navigation budget; unreachable sites skip fast
-const SITE_READY_MS = 10000;    // extra wait for a site's JS to render its verdict
+const SITE_TIMEOUT_MS = 20000; // per-site navigation budget; unreachable sites skip fast
+const SITE_READY_MS = 20000;    // extra wait for a site's JS to render its verdict
 
 const GC = 'Google Chrome';
 
@@ -41,7 +43,7 @@ const PROBE_WORKERS = async () => {
   });
   const shared = await new Promise((resolve) => {
     try {
-      const code = `onconnect = async (ev) => { const p = ev.ports[0]; const u = self.navigator.userAgentData; p.postMessage({ ua: self.navigator.userAgent, brands: u ? u.brands : null, heg: u ? await u.getHighEntropyValues(['formFactors', 'fullVersionList', 'platformVersion']).catch(() => null) : null }); };`;
+      const code = `onconnect = async (ev) => { const p = ev.ports[0]; const u = self.navigator.userAgentData; const brandsImmediate = u ? u.brands : null; await new Promise((r) => setTimeout(r, 80)); const u2 = self.navigator.userAgentData; const heg = u2 ? await u2.getHighEntropyValues(['formFactors', 'fullVersionList', 'platformVersion']).catch(() => null) : null; const brands = u2 ? u2.brands : null; p.postMessage({ ua: self.navigator.userAgent, brandsImmediate, brands, heg }); };`;
       const w = new SharedWorker(URL.createObjectURL(new Blob([code], { type: 'application/javascript' })));
       const t = setTimeout(() => resolve({ error: 'timeout' }), 5000);
       w.port.onmessage = (e) => { clearTimeout(t); resolve(e.data); };
@@ -61,8 +63,59 @@ const PROBE_CORE = async () => {
     await navigator.requestMediaKeySystemAccess('com.widevine.alpha', [{ initDataTypes: ['cenc'], videoCapabilities: [{ contentType: 'video/mp4; codecs="avc1.42E01E"' }] }]);
     widevine = 'supported';
   } catch (e) { widevine = `unsupported (${e.name})`; }
+
+  let uvpaa = null;
+  let conditionalMediation = null;
+  try {
+    if (typeof PublicKeyCredential?.isUserVerifyingPlatformAuthenticatorAvailable === 'function') {
+      uvpaa = await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
+    }
+  } catch { uvpaa = false; }
+  try {
+    if (typeof PublicKeyCredential?.isConditionalMediationAvailable === 'function') {
+      conditionalMediation = await PublicKeyCredential.isConditionalMediationAvailable();
+    }
+  } catch { conditionalMediation = false; }
+
+  const videoEl = document.createElement('video');
+  const audioEl = document.createElement('audio');
+  const h264 = videoEl.canPlayType('video/mp4; codecs="avc1.42E01E"');
+  const aac = audioEl.canPlayType('audio/mp4; codecs="mp4a.40.2"');
+  let mediaCapH264 = null;
+  try {
+    if (navigator.mediaCapabilities?.decodingInfo) {
+      const cap = await navigator.mediaCapabilities.decodingInfo({
+        type: 'file',
+        video: {
+          contentType: 'video/mp4; codecs="avc1.42E01E"',
+          width: 1280,
+          height: 720,
+          bitrate: 2000000,
+          framerate: 30,
+        },
+      });
+      mediaCapH264 = Boolean(cap?.supported);
+    }
+  } catch { mediaCapH264 = false; }
+
+  const c2d = document.createElement('canvas').getContext('2d');
+  let fonts = null;
+  if (c2d) {
+    const sample = 'mmmmmmmmmmlliWWWW12345';
+    const widths = {};
+    for (const family of ['Helvetica Neue', 'Menlo', 'Times']) {
+      c2d.font = `24px "${family}", monospace`;
+      widths[family] = Math.round(c2d.measureText(sample).width * 100) / 100;
+    }
+    fonts = {
+      widths,
+      distinct: new Set(Object.values(widths)).size >= 2,
+    };
+  }
+
   return {
     webdriver: navigator.webdriver,
+    visibilityState: document.visibilityState,
     ua: navigator.userAgent,
     brands: uad ? uad.brands : null,
     heg,
@@ -70,6 +123,12 @@ const PROBE_CORE = async () => {
     plugins: navigator.plugins.length,
     pdfViewerEnabled: navigator.pdfViewerEnabled,
     widevine,
+    uvpaa,
+    conditionalMediation,
+    h264,
+    aac,
+    mediaCapH264,
+    fonts,
     dpr: devicePixelRatio,
     screen: [screen.width, screen.height, screen.colorDepth],
     outer: [window.outerWidth, window.outerHeight],
@@ -106,12 +165,15 @@ const REBROWSER = () => {
     .filter((r) => r.length >= 3 && r[0]);
   const red = rows.filter((r) => r[0].includes('🔴')).map((r) => r[0].replace(/🔴\s*/, ''));
   const yellow = rows.filter((r) => r[0].includes('🟡')).map((r) => r[0].replace(/🟡\s*/, ''));
+  const yellowDetails = rows
+    .filter((r) => r[0].includes('🟡'))
+    .map((r) => ({ name: r[0].replace(/🟡\s*/, ''), note: r[2] || '' }));
   const green = rows.filter((r) => r[0].includes('🟢')).map((r) => r[0].replace(/🟢\s*/, ''));
-  return { total: rows.length, red, yellow, green };
+  return { total: rows.length, red, yellow, yellowDetails, green };
 };
 
 const DABI = () => {
-  const text = document.body.innerText;
+  const text = document.body?.innerText || '';
   const m = text.match(/\{\s*"isBot"\s*:[\s\S]*?\n\}/);
   if (!m) return { parsed: false };
   try {
@@ -166,7 +228,7 @@ async function withPage(ctx, url, { waitUntil = 'domcontentloaded', timeout = 25
   }
 }
 
-async function runRemote(ctx, results, { name, url, waitUntil, timeout = SITE_TIMEOUT_MS, settle, ready, probe, evaluate, json }) {
+async function runRemote(ctx, results, probes, { name, url, waitUntil, timeout = SITE_TIMEOUT_MS, settle, ready, probe, evaluate }) {
   const ck = makeChecker(results);
   let page = null;
   try {
@@ -176,7 +238,7 @@ async function runRemote(ctx, results, { name, url, waitUntil, timeout = SITE_TI
       await page.waitForTimeout(800);
     }
     const data = await page.evaluate(probe);
-    if (json) console.log(JSON.stringify({ site: name, ...data }, null, 2));
+    probes[name] = data;
     const verdicts = evaluate(data);
     for (const v of verdicts) ck(`${name}: ${v.name}`, v.ok, v.detail || '');
   } catch (err) {
@@ -188,21 +250,29 @@ async function runRemote(ctx, results, { name, url, waitUntil, timeout = SITE_TI
 
 /**
  * @param {object} [opts]
- * @param {boolean} [opts.headless=false]
  * @param {boolean} [opts.remote=true]     include remote detector sites
- * @param {boolean} [opts.json=false]      machine-readable output
+ * @param {boolean} [opts.strict=false]    treat skipped checks as release gate failure
+ * @param {boolean} [opts.json=false]      suppress stdout text (caller prints structured JSON)
  * @param {boolean} [opts.quiet=false]     suppress per-check lines
- * @returns {Promise<{results: Array, passed:number, failed:number, skipped:number}>}
+ * @returns {Promise<{ok:boolean, strict:boolean, mode:string, kernel:string, vdisplay:object|null, results: Array, probes:object, passed:number, failed:number, skipped:number}>}
  */
 export async function runFingerprint(opts = {}) {
-  const { headless = false, remote = true, json = false, quiet = false, siteTimeoutMs = SITE_TIMEOUT_MS } = opts;
+  const { remote = true, strict = false, json = false, quiet = false, siteTimeoutMs = SITE_TIMEOUT_MS } = opts;
   const results = [];
+  const probes = {};
   const ck = makeChecker(results);
-  const profile = `${DEFAULT_PROFILE_DIR}-fingerprint`;
+  const profile = `${DEFAULT_PROFILE_DIR}-fingerprint-chrome`;
   const T = siteTimeoutMs;
 
-  const ctx = await launch(profile, { headless });
+  let stealthMeta = null;
+  const ctx = await launch(profile, {
+    vdisplayName: 'Stealth Virtual Display (fingerprint-probe)',
+    vdisplaySerial: profileSerialForName('fingerprint-probe', STATE_ROOT),
+    downloadDir: path.join(profile, 'downloads'),
+    crashpadDir: path.join(profile, 'crashpad'),
+  });
   try {
+    stealthMeta = ctx.__stealth;
     if (!quiet && !json) {
       const s = ctx.__stealth;
       console.log(`\nmode=${s.mode}  kernel=${s.version}  vdisplay=${s.vdisplay ? `${s.vdisplay.width}x${s.vdisplay.height}@${s.vdisplay.scale}x` : 'off'}\n`);
@@ -220,8 +290,9 @@ export async function runFingerprint(opts = {}) {
     }
 
     if (core) {
-      if (json) console.log(JSON.stringify({ core }, null, 2));
+      probes.core = core;
       ck('navigator.webdriver === false', core.webdriver === false, String(core.webdriver));
+      ck('document.visibilityState === "visible"', core.visibilityState === 'visible', String(core.visibilityState));
       ck('UA has no "Headless"', !/Headless/.test(core.ua));
       ck('UA-CH brands include Google Chrome', hasChromeBrand(core.brands), JSON.stringify(brandSet(core.brands)));
       ck('UA-CH brands have no Headless', !hasHeadlessBrand(core.brands));
@@ -233,19 +304,34 @@ export async function runFingerprint(opts = {}) {
       ck('UA-CH platformVersion is non-empty', typeof core.heg?.platformVersion === 'string' && core.heg.platformVersion.length > 0, String(core.heg?.platformVersion));
       ck('DedicatedWorker brands include Google Chrome', hasChromeBrand(core.workers.dedicated?.brands), JSON.stringify(brandSet(core.workers.dedicated?.brands)));
       ck('DedicatedWorker formFactors includes Desktop', Array.isArray(core.workers.dedicated?.heg?.formFactors) && core.workers.dedicated.heg.formFactors.includes('Desktop'));
+      ck('SharedWorker immediate (t=0ms) brands include Google Chrome', hasChromeBrand(core.workers.shared?.brandsImmediate), JSON.stringify(brandSet(core.workers.shared?.brandsImmediate)));
       ck('SharedWorker brands include Google Chrome', hasChromeBrand(core.workers.shared?.brands), JSON.stringify(brandSet(core.workers.shared?.brands)));
       ck('SharedWorker formFactors includes Desktop', Array.isArray(core.workers.shared?.heg?.formFactors) && core.workers.shared.heg.formFactors.includes('Desktop'));
+      if (process.platform === 'darwin') {
+        ck('WebAuthn platform authenticator (Touch ID / Passkey) available', core.uvpaa === true, String(core.uvpaa));
+        ck('WebAuthn conditional mediation (Passkey autofill) available', core.conditionalMediation === true, String(core.conditionalMediation));
+      }
       ck('window.chrome present', core.hasChrome);
       ck('plugins >= 3', core.plugins >= 3, String(core.plugins));
       ck('pdfViewerEnabled', core.pdfViewerEnabled === true);
       ck('WebGL renderer is hardware (not SwiftShader)', !!core.webglRenderer && !/SwiftShader/i.test(core.webglRenderer), String(core.webglRenderer));
       ck('Widevine CDM available', core.widevine === 'supported', core.widevine);
+      ck('H.264 codec supported', core.h264 === 'probably' || core.h264 === 'maybe', String(core.h264));
+      ck('H.264 MediaCapabilities supported', core.mediaCapH264 === true, String(core.mediaCapH264));
+      ck('AAC codec supported', core.aac === 'probably' || core.aac === 'maybe', String(core.aac));
+      ck('Font metrics distinct across system fonts', Boolean(core.fonts?.distinct), JSON.stringify(core.fonts?.widths));
+      if (stealthMeta?.vdisplay?.scale === 2) {
+        ck('devicePixelRatio === 2 (Retina vdisplay)', core.dpr === 2, String(core.dpr));
+      }
+      if (process.platform === 'darwin' && stealthMeta?.vdisplay) {
+        ck('Display P3 color gamut supported', core.p3 === true, String(core.p3));
+      }
       ck('screen is not headless default 800x600', !(core.screen[0] === 800 && core.screen[1] === 600), `${core.screen[0]}x${core.screen[1]}@${core.screen[2]}`);
       ck('inner < outer (real window chrome)', core.inner[1] < core.outer[1], `${core.inner[1]} < ${core.outer[1]}`);
     }
 
     // ---- 2. HTTP-level Client Hints on main document ----
-    await runRemote(ctx, results, {
+    await runRemote(ctx, results, probes, {
       name: 'httpbin',
       url: 'https://httpbin.org/headers',
       timeout: T,
@@ -259,7 +345,6 @@ export async function runFingerprint(opts = {}) {
           { name: 'HTTP User-Agent has no "Headless"', ok: !/Headless/i.test(h['User-Agent'] || '') },
         ];
       },
-      json,
     });
 
     // ---- 3. background tab (CDP Target.createTarget path) first request ----
@@ -278,44 +363,49 @@ export async function runFingerprint(opts = {}) {
 
     // ---- 4. remote detectors ----
     if (remote) {
-      await runRemote(ctx, results, {
+      await runRemote(ctx, results, probes, {
         name: 'sannysoft', url: 'https://bot.sannysoft.com/', settle: 3500, timeout: T,
         probe: SANNY,
         evaluate: (d) => (d.total === 0
           ? [{ name: 'table parsed', ok: false, detail: '0 rows' }]
           : [{ name: 'no warning/failed rows', ok: d.bad.length === 0, detail: d.bad.join(', ') || 'clean' }]),
-        json,
       });
 
-      await runRemote(ctx, results, {
+      await runRemote(ctx, results, probes, {
         name: 'rebrowser', url: 'https://bot-detector.rebrowser.net/',
         timeout: T,
         ready: () => document.querySelectorAll('table tr').length >= 10,
         probe: REBROWSER,
-        evaluate: (d) => (d.total === 0
-          ? [{ name: 'table parsed', ok: false, detail: '0 rows' }]
-          : [
-              { name: 'no red detections', ok: d.red.length === 0, detail: d.red.join(', ') || `${d.green.length} green` },
-              { name: 'no yellow detections', ok: d.yellow.length === 0, detail: d.yellow.join(', ') || 'none' },
-              { name: 'runtimeEnableLeak green', ok: d.green.includes('runtimeEnableLeak') },
-              { name: 'headless green', ok: d.green.includes('headless') },
-              { name: 'nativeTampering green', ok: d.green.includes('nativeTampering') },
-            ]),
-        json,
+        evaluate: (d) => {
+          if (d.total === 0) return [{ name: 'table parsed', ok: false, detail: '0 rows' }];
+          const actionableYellow = (d.yellowDetails || [])
+            .filter((y) => !(y.name === 'useragent' && /higher than the latest stable release/i.test(y.note)))
+            .map((y) => y.name);
+          const yellowDetail = actionableYellow.length > 0
+            ? actionableYellow.join(', ')
+            : (d.yellow.length > 0 ? `none (ignored ${d.yellow.join(', ')})` : 'none');
+          return [
+            { name: 'no red detections', ok: d.red.length === 0, detail: d.red.join(', ') || `${d.green.length} green` },
+            { name: 'no yellow detections', ok: actionableYellow.length === 0, detail: yellowDetail },
+            { name: 'runtimeEnableLeak green', ok: d.green.includes('runtimeEnableLeak') },
+            { name: 'headless green', ok: d.green.includes('headless') },
+            { name: 'nativeTampering green', ok: d.green.includes('nativeTampering') },
+          ];
+        },
       });
 
-      await runRemote(ctx, results, {
+      await runRemote(ctx, results, probes, {
         name: 'deviceandbrowserinfo', url: 'https://deviceandbrowserinfo.com/are_you_a_bot',
-        timeout: T,
-        ready: () => /You are (human|a bot)/i.test(document.body.innerText),
+        waitUntil: 'commit',
+        timeout: Math.max(T, 30000),
+        ready: () => Boolean(document.body && /You are (human|a bot)/i.test(document.body.innerText)),
         probe: DABI,
         evaluate: (d) => (d.parsed
           ? [{ name: 'isBot === false', ok: d.isBot === false, detail: d.flags.join(', ') || 'clean' }]
           : [{ name: 'result parsed', ok: false, detail: 'JSON not found' }]),
-        json,
       });
 
-      await runRemote(ctx, results, {
+      await runRemote(ctx, results, probes, {
         name: 'creepjs', url: 'https://abrahamjuliot.github.io/creepjs/', settle: 8000, timeout: T,
         probe: CREEP,
         evaluate: (d) => [
@@ -324,19 +414,19 @@ export async function runFingerprint(opts = {}) {
           { name: 'ServiceWorker UA has no Headless', ok: !!d.swUa && !/Headless/i.test(d.swUa), detail: d.swUa || 'n/a' },
           { name: 'ServiceWorker userAgentData is Google Chrome', ok: !!d.swUad && /Google Chrome/i.test(d.swUad), detail: d.swUad || 'n/a' },
         ],
-        json,
       });
 
-      await runRemote(ctx, results, {
+      await runRemote(ctx, results, probes, {
         name: 'browserleaks', url: 'https://browserleaks.com/client-hints',
         timeout: T,
-        ready: () => document.querySelectorAll('table tr').length >= 5,
+        ready: () => [...document.querySelectorAll('table tr')].some(
+          (tr) => tr.cells.length >= 2 && tr.cells[0].innerText.trim() === 'Sec-CH-UA-Form-Factors' && tr.cells[1].innerText.trim().length > 0,
+        ),
         probe: BROWSERLEAKS,
         evaluate: (rows) => [
           { name: 'Sec-CH-UA includes "Google Chrome"', ok: (rows['Sec-CH-UA'] || '').includes(`"${GC}"`), detail: rows['Sec-CH-UA'] || 'missing' },
           { name: 'Sec-CH-UA-Form-Factors is Desktop', ok: (rows['Sec-CH-UA-Form-Factors'] || '').includes('"Desktop"'), detail: rows['Sec-CH-UA-Form-Factors'] || 'missing' },
         ],
-        json,
       });
     }
   } finally {
@@ -346,6 +436,7 @@ export async function runFingerprint(opts = {}) {
   const passed = results.filter((r) => r.status === 'pass').length;
   const failed = results.filter((r) => r.status === 'fail').length;
   const skipped = results.filter((r) => r.status === 'skip').length;
+  const ok = failed === 0 && (!strict || skipped === 0);
 
   if (!quiet && !json) {
     console.log('');
@@ -354,5 +445,16 @@ export async function runFingerprint(opts = {}) {
       console.log(`${icon} ${r.name}${r.detail ? `  (${r.detail})` : ''}`);
     }
   }
-  return { results, passed, failed, skipped };
+  return {
+    ok,
+    strict,
+    mode: stealthMeta?.mode || null,
+    kernel: stealthMeta?.version || null,
+    vdisplay: stealthMeta?.vdisplay || null,
+    results,
+    probes,
+    passed,
+    failed,
+    skipped,
+  };
 }

@@ -1,0 +1,57 @@
+{
+  "schemaVersion": 1,
+  "engine": "chrome",
+  "product": "Google Chrome",
+  "platform": "darwin",
+  "arch": "arm64",
+  "version": "159.0.8154.108",
+  "bundleVersion": "8154.108",
+  "bundleId": "com.google.Chrome",
+  "teamIdentifier": "EQHXZ8M8AV",
+  "dmg": {
+    "filename": "GoogleChrome-159.0.8154.108.dmg",
+    "size": 291002326,
+    "sha256": "afffa8d0d873b6236b1d60ddcbb38df8480b8dbbcb36ca810b18d76e02dc2ef4"
+  },
+  "primary": {
+    "milestonePrefix": "159.",
+    "ap": "universal",
+    "urls": [
+      "https://dl.google.com/release2/chrome/adyw427vpw4om2faimd5t6gauaxq_159.0.8154.108/GoogleChrome-159.0.8154.108.dmg",
+      "https://edgedl.me.gvt1.com/edgedl/release2/chrome/adyw427vpw4om2faimd5t6gauaxq_159.0.8154.108/GoogleChrome-159.0.8154.108.dmg"
+    ]
+  },
+  "fallback": {
+    "provider": "github-release",
+    "repo": "nyaaorick/stealth-browser",
+    "tag": "chrome-159.0.8154.108-darwin-universal",
+    "chunkBytes": 99614720,
+    "parts": [
+      {
+        "name": "GoogleChrome-159.0.8154.108.dmg.part00",
+        "url": "https://github.com/nyaaorick/stealth-browser/releases/download/chrome-159.0.8154.108-darwin-universal/GoogleChrome-159.0.8154.108.dmg.part00",
+        "size": 99614720,
+        "sha256": "40f20d1eb905d64a761a1f183902d81b93e7917d2f119e7050bffeeb0bf4eb63"
+      },
+      {
+        "name": "GoogleChrome-159.0.8154.108.dmg.part01",
+        "url": "https://github.com/nyaaorick/stealth-browser/releases/download/chrome-159.0.8154.108-darwin-universal/GoogleChrome-159.0.8154.108.dmg.part01",
+        "size": 99614720,
+        "sha256": "ff90f41a7120ca540f9bb904c6d46242b5fd99e518a5cb9fdf48abc9b1e9a462"
+      },
+      {
+        "name": "GoogleChrome-159.0.8154.108.dmg.part02",
+        "url": "https://github.com/nyaaorick/stealth-browser/releases/download/chrome-159.0.8154.108-darwin-universal/GoogleChrome-159.0.8154.108.dmg.part02",
+        "size": 91772886,
+        "sha256": "d0098fef5cc6012bc28acf7b44d2b7ea8d1d2a0644bdd7433e9ece3ebc233a49"
+      }
+    ]
+  },
+  "integrity": {
+    "provisionProfileSha256": "46c33efe335b5bcaeeac5c6a886543586fa8945450884b8a53bba71f76cc7913",
+    "mainBinarySha256": "af19de78c78f4b894f6588390d6a808f6c98966d95e74fceaf487f47ba6fb933",
+    "widevineSha256": "e1e9f6b0c77f4251542a2f49dda419c85eda88c5d9ef2721d5d594dc195a6e5f",
+    "bundleInventorySha256": "39c573aa3a49d544522e07f56f2dede736702418169a0b3baec7b494bf64e054"
+  },
+  "publishedAt": "2026-12-16T19:04:30.961Z"
+}

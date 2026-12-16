@@ -3,7 +3,7 @@
   "version": "2.0.0",
   "private": true,
   "type": "module",
-  "description": "Lightweight isolated CLI browser with bundled Chrome for Testing, macOS virtual-display background headed mode, and lazy auto-sleep daemon.",
+  "description": "Lightweight isolated CLI browser with genuine Google Chrome kernel, macOS virtual-display background headed mode, Keychain-backed Passkeys, and lazy auto-sleep daemon.",
   "license": "MIT",
   "engines": {
     "node": ">=20"
@@ -19,20 +19,22 @@
     "src/",
     "scripts/",
     "native/",
-    ".githooks/",
-    "runtime/cft/",
     "runtime/bin/",
     "README.md",
     "LICENSE"
   ],
   "scripts": {
-    "postinstall": "node scripts/fetch-cft-assets.mjs --install-hooks",
-    "fetch-cft": "node scripts/fetch-cft-assets.mjs",
-    "cft:release": "node scripts/publish-cft-release.mjs",
+    "kernel:fetch": "node scripts/fetch-kernel.mjs",
+    "kernel:check": "node scripts/fetch-kernel.mjs --check",
+    "kernel:publish": "node scripts/publish-kernel-release.mjs",
+    "sync-chrome": "node scripts/sync-chrome-kernel.mjs",
+    "sync-chrome:check": "node scripts/sync-chrome-kernel.mjs --check",
     "doctor": "node bin/cli.mjs doctor",
-    "resign": "node scripts/resign-cft.mjs",
-    "resign:check": "node scripts/resign-cft.mjs --check",
-    "fingerprint": "node bin/cli.mjs doctor --fingerprint"
+    "fingerprint": "node bin/cli.mjs doctor --fingerprint",
+    "test": "node --test tests/engine-isolation.test.mjs tests/auth-login.test.mjs tests/low-ram-tabs.test.mjs tests/kernel-fetch.test.mjs",
+    "build:app": "node scripts/build-macos-app.mjs",
+    "sign:app": "bash scripts/sign-macos.sh",
+    "build:dmg": "bash scripts/build-dmg.sh"
   },
   "dependencies": {
     "patchright-core": "1.65.2"

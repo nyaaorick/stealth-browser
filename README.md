@@ -1,163 +1,138 @@
 # stealth-browser
 
-**An agent-first CLI browser & automation runtime — real headed Chrome on an offscreen virtual display, low-leakage driver, full-chain fingerprint alignment, and zero-RAM auto-sleep.**
+**An agent-first macOS browser engine & menu bar shell — unmodified genuine Google Chrome running strictly headed in two modes: default offscreen virtual-display background mode, or foreground `--visible` mode.**
 
 ![stealth-browser demo](./assets/demo.gif)
 
 > **Disclaimer**
 >
-> This project is provided **strictly for educational, research, and authorized testing purposes** (browser automation architecture, Client Hints, and fingerprint consistency testing). Do not use it to violate any website's Terms of Service, bypass security controls, or perform unauthorized automation. You are solely responsible for how you use this tool.
+> This project is provided **strictly for personal research, browser automation, and authorized testing**. Do not use it to violate any website's Terms of Service, bypass security controls, or perform unauthorized automation. You are solely responsible for how you use this tool.
 
 ---
 
-## Why stealth-browser?
+## Architecture
 
-Most everyday web tasks for AI agents break on brittle headless browsers or interrupt your desktop with pop-up Chrome windows. `stealth-browser` (`sb`) gives coding agents and automation scripts a clean, reliable browser that stays completely out of your way:
+`stealth-browser` (`sb`) wraps an **unmodified genuine Google Chrome** bundle (`EQHXZ8M8AV`, with `Contents/embedded.provisionprofile` and Widevine CDM intact) inside a lightweight Swift/AppKit menu bar shell and per-profile Unix-socket daemons:
 
-- **Agent-First CLI for Daily Web Work**
-  Zero-dependency CLI (`bin/cli.mjs`) designed for shell-driven agents and scripts: navigate pages, extract compact structured `snapshot`s (headings, interactive selectors, visible text), click, fill/type forms, press keys, run JS, manage background tabs, inspect cookies, and capture screenshots with persistent sessions.
-- **True Headed Mode on an Offscreen Virtual Display**
-  On macOS, a prebuilt `CGVirtualDisplay` helper (`./runtime/bin/vdisplay`, 53 KB) attaches an invisible offscreen monitor (`1440x900@2x`). Chrome runs in **real headed mode** — hardware Metal GPU, Retina DPR=2, Display P3, genuine window chrome (`inner < outer`), and Widevine CDM — with **zero popups on your main screen and zero focus stealing**, avoiding headless-browser artifacts and reducing false-positive bot flags on routine sites.
-- **Low-Leakage Driver + Full-Chain Fingerprint Alignment**
-  Driven by `patchright-core` (Playwright-compatible API with the main-frame `Runtime.enable` leak patched out), combined with minimal CDP gap-fills:
-  - Browser-level `Emulation.setUserAgentOverride` aligns User-Agent and Client Hints (`Google Chrome` + Chromium GREASE brands, `formFactors: ["Desktop"]`, host `platformVersion`/arch) consistently across **pages, OOPIFs, popups, DedicatedWorkers, SharedWorkers, and ServiceWorkers**.
-  - Host-faithful Chrome defaults and natural window geometry.
-  - Background tab creation via CDP `Target.createTarget({ background: true })` and graceful teardown via `Browser.close`.
-- **Multi-Profile Isolation (L1 + L2)**
-  Run multiple independent accounts concurrently with zero state bleed. Each profile gets its own isolated Chromium `user-data/` directory (cookies, history, logins, storage), Unix domain socket, daemon process, and distinct macOS `CGVirtualDisplay` serial (**L1**), plus per-profile proxy, IANA timezone, BCP-47 locale, and window size (**L2**).
-- **Live Terminal Viewer (`sb watch`)**
-  Attach a lightweight, read-only terminal preview (`ANSI` TrueColor half-blocks by default, or optional Kitty graphics via `--proto kitty`) to observe what an agent is doing offscreen in real time. Pressing `q`, `Esc`, or `Ctrl+C` detaches immediately without closing the browser.
-- **Human-in-the-Loop Takeover (`sb show` / `sb hide`)**
-  Pull the real Chrome window from its offscreen virtual display onto your main screen whenever manual password, passkey, or 2FA input is needed, then push it right back offscreen with `sb hide`.
-- **Lazy-Start, Auto-Sleep Daemon (0 RAM Idle)**
-  The CLI talks to a lightweight per-profile background daemon over a Unix Domain Socket (`./runtime/profiles/<name>/daemon.sock`). It starts lazily on the first browser command and automatically closes Chrome, destroys the virtual display, and exits back to **0 RAM** after 10 minutes of inactivity (paused while a `watch` viewer is attached).
-- **Self-Contained Single-Kernel Runtime**
-  Ships a locked Chrome for Testing `159.0.8154.6` (Playwright rev `1255`) declared in [`runtime/cft/manifest.json`](./runtime/cft/manifest.json) — no host Chrome scanning and no Xcode/clang compilation required. Only the single >100 MB `Google Chrome for Testing Framework` binary (244.6 MiB, adhoc sealed for `codesign --verify --deep --strict`) is `.gitignore`d and hosted as a gzipped GitHub Release asset (~113 MiB), automatically downloaded and SHA-256 verified to its exact path on `npm install`, `git pull` (via `.githooks`), `npm run doctor`, or first launch.
+- **Pure Two Headed Modes (No Headless Mode, Zero UA/JS Spoofing)**
+  - **Virtual-Display Background Mode (default)**: attaches an offscreen macOS `CGVirtualDisplay` (`runtime/bin/vdisplay`, `1440x900@2x`, Display P3, 60 Hz) so genuine Google Chrome runs headed in the background with hardware Metal WebGL, Retina DPR=2, genuine window chrome (`inner < outer`), zero main-screen popups, and zero focus stealing.
+  - **Foreground Mode (`--visible` / `visible: true`)**: launches directly onto your main desktop without a virtual display.
+  - Headless mode and legacy CfT/UA-CH/init-script spoofing layers have been removed; websites see unmodified native Chrome.
+- **Unmodified Chrome Passkeys & Security**
+  - Preserves Apple iCloud Keychain / Passwords, local Touch ID (`uvpaa` + conditional mediation), Google Cloud Passkeys / Chrome Sync, and iPhone QR / hardware security keys, while keeping host `com.google.Chrome` plist isolation via a transactional host-plist journal (`LastRunAppBundlePath` restoration), Crashpad isolation (`BREAKPAD_DUMP_LOCATION`), scoped process env (no leaked shell secrets), and a `.noindex` dev kernel path + `lsregister -u` deduplication.
+- **Swift Menu Bar + Floating ScreenCaptureKit Monitor (`StealthBrowser.app`)**
+  - Passive virtual-display monitoring via `ScreenCaptureKit` (`SCContentFilter` scoped strictly to each profile's Chrome PID — zero extra CDP attachment), real-time caller attribution (`Claude Code`, `Codex`, `Antigravity`, `Cursor`, `OpenCode`, shells), one-click **Show / Hide** takeover, **Stop All**, **Install sb CLI**, Dock activation surfacing, and macOS default-browser link routing (`sb open-external`).
+- **Native Engine Guard & Lifecycle Resilience (`runtime/bin/engine-guard`)**
+  - Detached `kqueue()` watchdog cleans up orphaned Chrome/`vdisplay` processes and reconciles host plist even after daemon `SIGKILL`; POSIX `flock` leases serialize profile mutations; `URL` / `NSURLIsExcludedFromBackupKey` marks Crashpad and caches excluded from Time Machine; `--check-policy` surfaces forced Chrome enterprise policies.
+- **Two-Tier Low-RAM Tab Lifecycle + Auto-Sleep (`0 RAM` Idle)**
+  - Only the active tab + recent active budget (default `<= 2` active renderers) stay live inside Chrome; excess clean background tabs are automatically **suspended** (`url`, `title`, scroll position, same-origin `sessionStorage`, and non-password form drafts captured cleanly while protecting active logins, `onbeforeunload`, playing media, and pinned tabs).
+  - Chrome native Memory Saver (`high_efficiency_mode`) and disabled background preloading (`net.network_prediction_options = 2`) curb background renderer bloat; `daemon.mjs` lazy-loads `patchright-core` with `--max-old-space-size=96` and auto-saves tabs to `0600` `session-tabs.json` on 3-minute idle sleep (0 RAM idle). Use `sb trim` / `sb pin` / `sb unpin` for manual control.
+- **Isolated Multi-Profile Storage (`user-data-chrome/`)**
+  - Each profile isolates L1 state (`user-data-chrome/`, `crashpad/`, `downloads/`, `.profile.lock`, `daemon.pid`, `profile.json`, namespaced `CGVirtualDisplay` serial) and L2 settings (`proxy`, `tz`, `locale`, `windowSize`, `downloadDir`, `themeColor`, managed `Default/Preferences` / `Local State`).
 
 ---
 
-## Installation
+## Requirements & Setup (Development)
 
-Requires **Node.js >= 20** (macOS Apple Silicon `darwin/arm64` for the bundled CfT + `CGVirtualDisplay` virtual-display mode).
+Requires **Node.js >= 20**, **Xcode Command Line Tools** (`clang`, `swiftc`), and `/Applications/Google Chrome.app` on macOS Apple Silicon (`darwin/arm64`).
 
 ```sh
 git clone https://github.com/nyaaorick/stealth-browser.git
 cd stealth-browser
 npm install
+npm run sync-chrome -- --force   # stages unmodified Google Chrome.app into browser/kernel/engine.noindex/
 npm run doctor
 ```
 
-`npm install` installs `patchright-core`, automatically downloads and SHA-256 verifies the release-hosted `Google Chrome for Testing Framework` into its exact `.app` bundle path, and configures local `.githooks` so future `git pull` / `git checkout` / `git rebase` operations stay in sync automatically.
-
 ---
 
-## CLI Usage
+## CLI Usage (`sb`)
 
 ```sh
-# Diagnose bundled CfT, release asset SHA-256, codesign --strict seal, vdisplay, and daemon (no browser launch)
-node bin/cli.mjs doctor
+# Diagnose Chrome kernel integrity hashes, codesign, provisioning profile, engine-guard, policies, host plist, and vdisplay
+sb doctor
 
-# Run the in-browser fingerprint & bot-detection regression suite (virtual-display headed by default)
-node bin/cli.mjs doctor --fingerprint          # full suite (36 checks; unreachable remote sites are skipped)
-node bin/cli.mjs doctor --fingerprint --local  # local + httpbin checks only (23 checks)
+# Run the in-browser fingerprint, Passkey, Widevine & bot-detection suite (virtual-display headed by default)
+sb doctor --fingerprint --strict          # full local + remote detector suite
+sb doctor --fingerprint --local --strict  # local checks only
 
-# Check daemon/browser status without triggering lazy-start
-node bin/cli.mjs status
+# Check status without auto-starting daemon/browser
+sb status
 
-# Navigate and inspect (first command lazily boots daemon + offscreen virtual display + CfT)
-node bin/cli.mjs open https://news.ycombinator.com
-node bin/cli.mjs snapshot --max-chars 1500
-node bin/cli.mjs text "h1"
-node bin/cli.mjs html "main"
+# Navigate & inspect (first command lazily boots daemon + virtual display + genuine Chrome)
+sb open https://example.com
+sb snapshot --max-chars 1500
+sb text "h1"
+sb html "main"
 
-# Open a background tab without stealing focus
-node bin/cli.mjs new-tab https://example.com
-node bin/cli.mjs tabs
-node bin/cli.mjs switch 0
-node bin/cli.mjs close-tab 1
+# Explicitly start in virtual-display background mode or foreground desktop mode
+sb start
+sb start --visible
 
-# Interact, evaluate JS, inspect cookies, and take screenshots
-node bin/cli.mjs click "a"
-node bin/cli.mjs fill "input[name='q']" "hello world"
-node bin/cli.mjs type "textarea" "agent input"
-node bin/cli.mjs press Enter
-node bin/cli.mjs wait 500
-node bin/cli.mjs eval "navigator.userAgentData.brands"
-node bin/cli.mjs cookies
-node bin/cli.mjs screenshot ./page.png --full
+# Open tabs, manage 2-tier active/suspended tabs & manually reclaim memory
+sb new-tab https://example.com
+sb tabs
+sb switch 0
+sb pin 0
+sb unpin 0
+sb trim --keep 1
+sb close-tab 1
 
-# Gracefully close Chrome (CDP Browser.close), tear down virtual display, and exit daemon (0 RAM)
-node bin/cli.mjs stop
-node bin/cli.mjs stop --all                    # stop all running profile daemons
+# Interact, evaluate JS, inspect cookies, screenshots
+sb click "a"
+sb fill "input[name='q']" "hello world"
+sb type "textarea" "agent input"
+sb press Enter
+sb wait 500
+sb eval "navigator.userAgentData.brands"
+sb cookies
+sb screenshot ./page.png --full
+
+# Terminal live viewer (ANSI TrueColor or Kitty graphics)
+sb watch --fps 6 --proto ansi
+
+# Human-in-the-loop takeover (move window onscreen for Passkey / 2FA, or push back to virtual display)
+sb show
+sb hide
+sb open-external https://example.com
+
+# Smart login, local credential vault (Apple Passwords / Chrome CSV / TOTP), and software Passkeys
+sb login --user me@example.com --pass "secret" --totp-secret JBSWY3DPEHPK3PXP --save
+sb login                          # zero-arg auto-login via saved vault + software passkey
+sb vault import ./passwords.csv   # Apple Passwords / Chrome / 1Password / Bitwarden CSV
+sb vault list
+sb vault totp example.com
+sb passkey enroll
+sb passkey list
+
+# Gracefully close Chrome, teardown virtual display, restore host plist, exit daemon (0 RAM)
+sb stop
+sb stop --all
 ```
 
-### Multi-Profile Isolation (L1 + L2)
-
-Each profile isolates both browser state (cookies, logins, cache, daemon, and offscreen virtual display) and Playwright-native environment settings (proxy, timezone, locale, window size):
+### Multi-Profile Management (`sb profile`)
 
 ```sh
-# Create isolated profiles with optional L2 settings
-node bin/cli.mjs profile create work --tz America/New_York --locale en-US --window-size 1440x900 --notes "Work account"
-node bin/cli.mjs profile create jp-shop --proxy socks5://user:pass@127.0.0.1:1080 --tz Asia/Tokyo --locale ja-JP
-
-# List profiles (* = active, live daemon status, redacted proxy credentials)
-node bin/cli.mjs profile list
-
-# Switch the sticky default profile, or target any profile ad hoc with -p / --profile
-node bin/cli.mjs profile use work
-node bin/cli.mjs -p jp-shop open https://example.com
-node bin/cli.mjs -p jp-shop status
-
-# Update or clear ("none") L2 settings, clone a stopped profile, or delete one
-node bin/cli.mjs profile update jp-shop --proxy none --window-size 1280x800
-node bin/cli.mjs profile clone work work-staging
-node bin/cli.mjs profile rm work-staging
-
-# Stop a single profile or every running profile at once
-node bin/cli.mjs -p jp-shop stop
-node bin/cli.mjs stop --all
+sb profile list
+sb profile create work --tz America/New_York --locale en-US --window-size 1440x900 --theme-color '#2A6FDB' --notes "Work"
+sb profile create jp-shop --proxy socks5://user:pass@127.0.0.1:1080 --tz Asia/Tokyo --locale ja-JP --download-dir ~/Downloads/jp
+sb profile use work
+sb -p jp-shop open https://example.com
+sb profile update jp-shop --proxy none --theme-color none --pref browser.show_home_button=true
+sb profile clone work work-staging
+sb profile rm work-staging
 ```
-
-### Live Terminal Viewer (`sb watch`)
-
-Stream a lightweight, read-only live preview of what an agent is doing on the offscreen virtual display directly inside your terminal (alias: `sb view`):
-
-```sh
-# Watch the active profile (or target one with -p <name>)
-node bin/cli.mjs watch
-node bin/cli.mjs -p work watch --fps 6 --proto ansi   # default TrueColor half-block renderer
-node bin/cli.mjs -p work watch --proto kitty          # Kitty Graphics Protocol (Ghostty / Kitty / WezTerm)
-```
-
-`sb watch` connects without waking Chrome if the profile is sleeping and automatically starts streaming frames as soon as an agent opens a page or switches tabs. Press `q`, `Esc`, or `Ctrl+C` to detach without interrupting the browser.
-
-### Human-in-the-Loop Takeover (`sb show` / `sb hide`)
-
-Need to enter a password, hardware key, or 2FA code manually? Move the real Chrome window from its offscreen virtual display onto your main desktop, interact normally, and send it back offscreen when done:
-
-```sh
-# Bring the real Chrome window onto the main screen and focus it
-node bin/cli.mjs show
-node bin/cli.mjs -p work show
-
-# Push the Chrome window back onto the offscreen virtual display
-node bin/cli.mjs hide
-node bin/cli.mjs -p work hide
-```
-
-Pass `--json` to any command for machine-readable output. You can also expose `sb` / `stealth-browser` globally with `npm link`.
 
 ### Environment Variables
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `SB_IDLE_TIMEOUT_MS` | `600000` (10 min) | Idle timeout before auto-closing browser, virtual display, and daemon |
-| `SB_PROFILE_NAME` | active profile (`default`) | Override the default profile name for CLI invocations |
-| `SB_PROFILES_DIR` | `./runtime/profiles` | Base directory for isolated L1/L2 profiles |
+| `SB_HOME` | `~/Library/Application Support/StealthBrowser` (packaged) / `./runtime` (dev) | Override writable state root |
+| `SB_SOCKET_DIR` | `/tmp/sb-<uid>` (packaged) / `<SB_HOME>/profiles` (dev) | Override Unix socket root (< 104 UTF-8 bytes) |
+| `SB_IDLE_TIMEOUT_MS` | `180000` (3 min) | Idle timeout before saving session tabs (`0600`) and exiting to 0 RAM |
+| `SB_MAX_ACTIVE_TABS` | `2` | Maximum live Chrome tab renderers before oldest clean tabs auto-suspend |
+| `SB_PROFILE_NAME` | active profile (`default`) | Override target profile name |
 | `SB_WATCH_PROTO` | `ansi` | Default terminal protocol for `sb watch` (`ansi` or `kitty`) |
-| `SB_SOCKET` | per-profile `daemon.sock` | Legacy override for Unix Domain Socket path (when `-p` is omitted) |
-| `SB_PROFILE` | per-profile `user-data` | Legacy override for Chrome user-data directory (when `-p` is omitted) |
-| `SB_SKIP_DOWNLOAD` | unset | Set to `1` to skip automatic GitHub Release asset download during `postinstall` |
 
 ---
 
@@ -173,44 +148,34 @@ import {
   closeBrowserGracefully,
 } from './index.mjs';
 
-// Automatically ensures the release-hosted CfT Framework is synced, then launches
-// headed Chrome on the offscreen macOS CGVirtualDisplay (zero focus steal).
-const ctx = await launch('./runtime/profiles/default/user-data');
+// Launches headed genuine Chrome on offscreen macOS CGVirtualDisplay by default (pass { visible: true } for main screen)
+const ctx = await launch('./runtime/profiles/default/user-data-chrome');
 console.log(browserInfo());
 
 const bgTab = await createBackgroundTab(ctx, 'https://example.com/');
 console.log(await bgTab.title());
 
-// Optional human-in-the-loop takeover: move Chrome onto the main screen, then back offscreen.
 await showBrowserWindow(ctx);
 await hideBrowserWindow(ctx);
-
-// Sends CDP Browser.close and tears down the virtual display (0 RAM).
 await closeBrowserGracefully(ctx);
 ```
 
 ---
 
-## Maintenance & Kernel Upgrades
+## Build, Test & DMG Packaging
 
-- **Sync or re-verify the release-hosted Framework binary manually:**
-  ```sh
-  npm run fetch-cft
-  ```
-- **Upgrade bundled Chrome for Testing:**
-  1. Replace `./runtime/cft/` with the new build and update `./runtime/cft/manifest.json`.
-  2. Re-sign the bundle adhoc so `codesign --verify --deep --strict` passes:
-     ```sh
-     npm run resign
-     ```
-  3. Compress and publish the signed Framework binary to GitHub Releases and refresh `manifest.json` metadata:
-     ```sh
-     npm run cft:release
-     ```
-- **Rebuild the macOS virtual-display helper** (only needed if you edit [`native/vdisplay.m`](./native/vdisplay.m)):
-  ```sh
-  clang -fobjc-arc -O2 -Wall -framework Foundation -framework CoreGraphics -framework AppKit native/vdisplay.m -o runtime/bin/vdisplay
-  ```
+```sh
+# Sync & cryptographically verify unmodified Chrome kernel
+npm run sync-chrome
+npm run sync-chrome:check
+
+# Run isolation, manifest security, flock, host plist, headless-removal & SIGKILL watchdog fault-injection tests
+npm test
+
+# Build StealthBrowser.app, sign outer binaries (3K364SBQT3 + Hardened Runtime) while preserving Chrome (EQHXZ8M8AV),
+# run full 46-check fingerprint release gate, and output signed dist/StealthBrowser.dmg
+npm run build:dmg
+```
 
 ---
 

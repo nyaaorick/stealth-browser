@@ -1,8 +1,0 @@
-#!/bin/sh
-# Auto-sync release-hosted CfT framework binary after branch checkout (`$3 = 1`).
-if [ "${3:-1}" = "1" ]; then
-  ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
-  if [ -f "$ROOT/scripts/fetch-cft-assets.mjs" ] && command -v node >/dev/null 2>&1; then
-    node "$ROOT/scripts/fetch-cft-assets.mjs" --if-needed
-  fi
-fi

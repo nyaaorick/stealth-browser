@@ -6,16 +6,37 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
-import { verifySignature, describeSignature, findAppBundle } from '../src/codesign.mjs';
-import { ensureExternalAssets, inspectExternalAssets, installGitHooks } from '../src/cft-assets.mjs';
 import {
+  verifySignature,
+  describeSignature,
+  findAppBundle,
+  hasProvisioningProfile,
+  verifyKernelBundleIntegrity,
+} from '../src/codesign.mjs';
+import {
+  IS_PACKAGED,
   PKG_ROOT,
-  CFT_MANIFEST_PATH,
+  ASSET_ROOT,
+  STATE_ROOT,
+  SOCKET_ROOT,
+  KERNEL_DIR,
+  KERNEL_MANIFEST_PATH,
+  KERNEL_LOCK_PATH,
   VDISPLAY_BIN,
+  ENGINE_GUARD_BIN,
+  HOST_PLIST_JOURNAL_PATH,
   DAEMON_SOCK,
   PROFILES_DIR,
   isExecutable,
+  hasEngineGuardBinary,
+  readKernelLock,
+  resolveBundledKernel,
 } from '../src/runtime.mjs';
+import {
+  ensureKernelInstalled,
+  isKernelInstalled,
+  uninstallKernel,
+} from '../src/kernel-fetch.mjs';
 import {
   DEFAULT_PROFILE_NAME,
   validateProfileName,
@@ -32,11 +53,35 @@ import {
   deleteProfile,
 } from '../src/profiles.mjs';
 import { runWatch } from '../src/watch.mjs';
+import { resolveCallerMeta } from '../src/caller.mjs';
+import {
+  parsePrefAssignment,
+  setPrefByPath,
+  readHostChromeBundlePath,
+  isStealthBrowserChromePath,
+  reconcileHostChromePlist,
+} from '../src/chrome-prefs.mjs';
+import {
+  checkForcedChromePolicy,
+  withProfileLease,
+} from '../src/engine-guard.mjs';
+import {
+  importVaultCsv,
+  addVaultEntry,
+  listVaultEntries,
+  getVaultEntryForLogin,
+  generateTotp,
+  removeVaultEntry,
+} from '../src/vault.mjs';
+import {
+  listPasskeys,
+  removePasskey,
+} from '../src/passkey.mjs';
 
 const DAEMON_ENTRY = path.join(PKG_ROOT, 'src', 'daemon.mjs');
 
 function printHelp() {
-  console.log(`stealth-browser (sb) — isolated bundled CfT CLI with multi-profile, live viewer & auto-sleep daemon
+  console.log(`stealth-browser (sb) — isolated genuine Chrome kernel CLI with multi-profile (user-data-chrome/), live viewer & auto-sleep daemon
 
 Usage:
   sb [-p <profile>] <command> [args] [--json]
@@ -48,22 +93,28 @@ Global Options:
 
 Profiles (L1 isolated cookies/logins + L2 proxy/timezone/locale/windowSize):
   profile list                  List all profiles, active marker, live daemon status, and L2 settings
-  profile create <name> [--proxy <url>] [--tz <iana>] [--locale <tag>] [--window-size <WxH>] [--notes <text>] [--use]
+  profile create <name> [--proxy <url>] [--tz <iana>] [--locale <tag>] [--window-size <WxH>] [--download-dir <path>] [--theme-color <hex>] [--pref <k=v>] [--notes <text>] [--use]
                                 Create a new isolated profile (pass --use to make it active)
-  profile update <name> [--proxy <url|none>] [--tz <iana|none>] [--locale <tag|none>] [--window-size <WxH|none>] [--notes <text|none>]
-                                Update or clear ("none") L2 settings on an existing profile
+  profile update <name> [--proxy <url|none>] [--tz <iana|none>] [--locale <tag|none>] [--window-size <WxH|none>] [--download-dir <path|none>] [--theme-color <hex|none>] [--pref <k=v>] [--clear-prefs] [--notes <text|none>]
+                                Update or clear ("none") L2 settings & managed Chrome prefs
   profile use <name>            Set the sticky default profile
   profile clone <src> <dst>     Clone a stopped profile (L2 config + Chromium user-data) to a new name
   profile rm <name> [--force]   Stop daemon if running and delete profile (--force resets "default")
 
-Lifecycle & Diagnostics:
-  doctor [--no-fetch]           Sync release CfT framework (unless --no-fetch) & verify CfT, codesign, vdisplay, profiles, daemon
-  doctor --fingerprint [--headless] [--local]
-                                Run in-browser fingerprint & bot-detection regression (vdisplay mode by default;
-                                --local skips remote detector sites)
+Lifecycle & Kernel Management:
+  kernel status                 Show pinned Chrome kernel lock & local installation status
+  kernel install [--force] [--source auto|primary|fallback] [--progress-json]
+                                Fetch & cryptographically verify pinned Chrome kernel (Google CDN + GitHub mirror)
+  kernel check                  Deep-verify installed Chrome kernel (EQHXZ8M8AV codesign + SHA-256 digests)
+  kernel uninstall [--force]    Remove managed Chrome kernel bundle (keeps profiles, vault & passkeys)
+  kernel path                   Print executable path to installed genuine Chrome binary
+  doctor [--no-fetch]           Verify pinned Chrome kernel, integrity hashes, engine-guard, policies, vdisplay, profiles
+  doctor --fingerprint [--local] [--strict]
+                                Run in-browser fingerprint & bot-detection regression (virtual-display headed mode;
+                                --local skips remote detector sites; --strict fails if any check is skipped)
   status                        Show daemon / browser / virtual-display status for target profile (never auto-starts)
-  start [--headless|--visible] [--idle-ms <ms>]
-                                Start daemon + browser explicitly
+  start [--visible] [--idle-ms <ms>] [--max-active-tabs <n>]
+                                Start daemon + headed browser (offscreen virtual display by default; --visible for main desktop)
   stop [--all]                  Close browser (CDP Browser.close), destroy virtual display, exit daemon (0 RAM)
 
 Live Preview & Human Takeover:
@@ -72,12 +123,16 @@ Live Preview & Human Takeover:
   show [--left N] [--top N] [--width N] [--height N]
                                 Move the real Chrome window from offscreen virtual display onto the main screen for manual input
   hide                          Move the Chrome window back onto the offscreen virtual display
+  open-external <url>           Atomically open an external http/https/file URL in a fresh tab and present Chrome window
 
-Tabs:
-  tabs                          List open tabs
-  new-tab [url] [--foreground]  Open tab (background via CDP Target.createTarget by default)
-  switch <index>                Switch active tab
+Tabs (2-Tier Active + Suspended Low-RAM Management):
+  tabs                          List all tabs (including [active]/[suspended] and [pinned] status)
+  new-tab [url] [--foreground]  Open tab (auto-suspends oldest clean background tab beyond --max-active-tabs)
+  switch <index>                Switch to tab (automatically restores [suspended] tab with scroll/session/drafts)
   close-tab [index]             Close tab (defaults to active tab)
+  pin [index]                   Pin tab to protect it from automatic or manual suspension
+  unpin [index]                 Unpin tab
+  trim [--keep N] [--force]     Immediately suspend clean inactive tabs down to N active renderers (default 1)
 
 Navigation & Inspection (patchright-core):
   open|goto <url>               Navigate active tab
@@ -96,7 +151,207 @@ Interaction:
   press <key> [selector]        Press keyboard key
   wait <selector|ms>            Wait for selector visible or N milliseconds
   eval <js>                     Evaluate JS expression in active tab
+
+Auth, Vault & Software Passkeys:
+  login [--user <u>] [--pass <p> | --pass-stdin] [--totp <code>] [--totp-secret <s>] [--save]
+        [--no-vault] [--no-passkey] [--no-auto-show] [--user-sel <css>] [--pass-sel <css>]
+        [--totp-sel <css>] [--submit-sel <css>]
+                                Smart single/two-step login using inline creds, local vault, software passkeys & TOTP
+  vault import <csvPath>        Import Apple Passwords / Chrome / 1Password / Bitwarden CSV
+  vault add <domain> --user <u> [--pass <p> | --pass-stdin] [--totp-secret <s|uri>] [--title <t>] [--notes <n>]
+  vault list [domain]           List saved credentials (redacted; never prints passwords or TOTP secrets)
+  vault totp <domain> [--user <u>]
+                                Print current TOTP code for a saved domain
+  vault rm <id|domain> [--user <u>]
+  passkey enroll [--rp-id <host>] [--timeout <ms>]
+                                Register a reusable software Passkey while clicking "Create Passkey" on current page
+  passkey list [rpId]           List enrolled software Passkeys (private keys omitted)
+  passkey rm <id|rpId>          Remove enrolled software Passkey(s)
 `);
+}
+
+function printVaultHelp() {
+  console.log(`Usage: sb vault <subcommand> [args] [--json]
+
+Subcommands:
+  import <csvPath>              Import Apple Passwords / Chrome / 1Password / Bitwarden CSV
+  add <domain> --user <u> [--pass <p> | --pass-stdin] [--totp-secret <s|uri>] [--title <t>] [--notes <n>]
+  list [domain]                 List stored vault entries (passwords & secrets redacted)
+  totp <domain> [--user <u>]    Compute live TOTP code for a stored entry
+  rm <id|domain> [--user <u>]   Remove vault entry by ID or domain
+`);
+}
+
+function printPasskeyHelp() {
+  console.log(`Usage: sb passkey <subcommand> [args] [--json]
+
+Subcommands:
+  enroll [--rp-id <host>] [--timeout <ms>]  Wait for WebAuthn registration on active tab and save software Passkey
+  list [rpId]                               List saved software Passkeys (private keys redacted)
+  rm <id|rpId>                              Remove saved software Passkey(s)
+`);
+}
+
+function readPasswordFromStdin() {
+  return fs.readFileSync(0, 'utf8').replace(/\r?\n$/, '');
+}
+
+async function handleVaultCommand(rest, flags) {
+  const [subcmd, ...args] = rest;
+  if (!subcmd || subcmd === 'help') {
+    printVaultHelp();
+    return;
+  }
+
+  switch (subcmd) {
+    case 'import': {
+      const csvPath = args[0];
+      if (!csvPath) throw new Error('Usage: sb vault import <csvPath>');
+      const res = importVaultCsv(csvPath);
+      if (flags.json) {
+        console.log(JSON.stringify(res, null, 2));
+        return;
+      }
+      console.log(`Imported ${res.imported}, updated ${res.updated}, skipped ${res.skipped} (total in vault: ${res.total}).`);
+      return;
+    }
+
+    case 'add': {
+      const target = args[0];
+      if (!target) {
+        throw new Error('Usage: sb vault add <domain-or-url> --user <u> [--pass <p> | --pass-stdin] [--totp-secret <s|uri>]');
+      }
+      if (flags.passStdin && flags.pass !== undefined) {
+        throw new Error('Pass either --pass or --pass-stdin, not both.');
+      }
+      const password = flags.passStdin ? readPasswordFromStdin() : flags.pass;
+      const isUrl = /^[a-zA-Z][a-zA-Z\d+.-]*:\/\//.test(target);
+      const added = addVaultEntry({
+        domain: isUrl ? undefined : target,
+        url: flags.url || (isUrl ? target : undefined),
+        title: flags.title,
+        username: flags.user,
+        password,
+        totpSecret: flags.totpSecret,
+        notes: flags.notes,
+      });
+      if (flags.json) {
+        console.log(JSON.stringify(added, null, 2));
+        return;
+      }
+      console.log(`Saved vault entry for "${added.domain}" (user=${added.username || '-'}, totp=${added.hasTotp ? 'yes' : 'no'}).`);
+      return;
+    }
+
+    case 'list':
+    case 'ls': {
+      const entries = listVaultEntries({ domain: args[0] });
+      if (flags.json) {
+        console.log(JSON.stringify({ entries, total: entries.length }, null, 2));
+        return;
+      }
+      if (entries.length === 0) {
+        console.log('Vault is empty.');
+        return;
+      }
+      const rows = entries.map((e) => [
+        e.id.slice(0, 8),
+        e.domain,
+        e.username || '-',
+        e.hasPassword ? 'yes' : 'no',
+        e.hasTotp ? 'yes' : 'no',
+        e.title || '-',
+      ]);
+      console.log(formatTable(['ID', 'DOMAIN', 'USER', 'PASS', 'TOTP', 'TITLE'], rows));
+      return;
+    }
+
+    case 'totp': {
+      const target = args[0];
+      if (!target) throw new Error('Usage: sb vault totp <domain-or-url> [--user <u>]');
+      const { entry } = getVaultEntryForLogin(target, { username: flags.user });
+      if (!entry) {
+        throw new Error(`No vault entry matched "${target}"${flags.user ? ` for user "${flags.user}"` : ''}.`);
+      }
+      if (!entry.totpSecret) {
+        throw new Error(`Vault entry for "${entry.domain}" (user=${entry.username || '-'}) has no TOTP secret configured.`);
+      }
+      const totp = generateTotp(entry.totpSecret);
+      const payload = { domain: entry.domain, username: entry.username || null, ...totp };
+      if (flags.json) {
+        console.log(JSON.stringify(payload, null, 2));
+        return;
+      }
+      console.log(`${totp.code} (${totp.remainingSec}s remaining) [${entry.domain} / ${entry.username || '-'}]`);
+      return;
+    }
+
+    case 'rm':
+    case 'delete':
+    case 'remove': {
+      const selector = args[0];
+      if (!selector) throw new Error('Usage: sb vault rm <id-or-domain> [--user <u>]');
+      const res = removeVaultEntry(selector, { username: flags.user });
+      if (flags.json) {
+        console.log(JSON.stringify(res, null, 2));
+        return;
+      }
+      console.log(`Removed ${res.removedCount} vault entry/entries.`);
+      return;
+    }
+
+    default:
+      throw new Error(`Unknown vault subcommand "${subcmd}". Run "sb vault help" for usage.`);
+  }
+}
+
+async function handlePasskeyLocalCommand(rest, flags) {
+  const [subcmd, ...args] = rest;
+  if (!subcmd || subcmd === 'help') {
+    printPasskeyHelp();
+    return;
+  }
+
+  switch (subcmd) {
+    case 'list':
+    case 'ls': {
+      const passkeys = listPasskeys({ rpId: args[0] });
+      if (flags.json) {
+        console.log(JSON.stringify({ passkeys, total: passkeys.length }, null, 2));
+        return;
+      }
+      if (passkeys.length === 0) {
+        console.log('No enrolled software Passkeys.');
+        return;
+      }
+      const rows = passkeys.map((p) => [
+        p.id.slice(0, 8),
+        p.rpId,
+        p.userName || p.userDisplayName || '-',
+        String(p.signCount ?? 0),
+        p.lastUsedAt || '-',
+      ]);
+      console.log(formatTable(['ID', 'RP_ID', 'USER', 'SIGN_COUNT', 'LAST_USED'], rows));
+      return;
+    }
+
+    case 'rm':
+    case 'delete':
+    case 'remove': {
+      const target = args[0];
+      if (!target) throw new Error('Usage: sb passkey rm <id-or-rpId>');
+      const res = removePasskey(target);
+      if (flags.json) {
+        console.log(JSON.stringify(res, null, 2));
+        return;
+      }
+      console.log(`Removed ${res.removedCount} enrolled software Passkey(s).`);
+      return;
+    }
+
+    default:
+      throw new Error(`Unknown passkey subcommand "${subcmd}". Run "sb passkey help" for usage.`);
+  }
 }
 
 function printProfileHelp() {
@@ -115,11 +370,15 @@ L2 Flags:
   --tz, --timezone <iana|none>            IANA timezone (e.g. America/New_York, Asia/Tokyo)
   --locale <bcp47|none>                   BCP-47 locale tag (e.g. en-US, ja-JP)
   --window-size <WxH|none>                Window size (e.g. 1440x900, 1280x800)
+  --download-dir <path|none>              Default download directory for Chrome Default/Preferences
+  --theme-color <hex|none>                Profile Chrome theme hex color (#RRGGBB) or "none"
+  --pref <dot.path=value>                 Set managed Chrome Default/Preferences entry (repeatable)
+  --clear-prefs                           Clear custom --pref overrides on this profile
   --notes <text|none>                     Human-readable notes
 `);
 }
 
-function sendRpc(socketPath, cmd, params = {}, timeoutMs = 60000) {
+function sendRpc(socketPath, cmd, params = {}, timeoutMs = 60000, meta = undefined) {
   return new Promise((resolve, reject) => {
     const conn = net.createConnection(socketPath);
     conn.setEncoding('utf8');
@@ -134,7 +393,8 @@ function sendRpc(socketPath, cmd, params = {}, timeoutMs = 60000) {
     }, timeoutMs);
 
     conn.once('connect', () => {
-      conn.write(`${JSON.stringify({ id: 1, cmd, params })}\n`);
+      const payload = { id: 1, cmd, params, ...(meta ? { meta } : {}) };
+      conn.write(`${JSON.stringify(payload)}\n`);
     });
 
     conn.on('data', (chunk) => {
@@ -181,6 +441,10 @@ async function probeProfileDaemon(socketPath) {
       tabsCount: 0,
       mode: 'sleeping',
       windowVisible: false,
+      displayId: null,
+      takeoverActive: false,
+      lastCaller: null,
+      activeRequests: [],
       pid: null,
     };
   }
@@ -192,6 +456,10 @@ async function probeProfileDaemon(socketPath) {
       tabsCount: Number(st.tabsCount) || 0,
       mode: st.browser?.mode || (st.browserRunning ? 'running' : 'sleeping'),
       windowVisible: Boolean(st.windowVisible),
+      displayId: st.browser?.vdisplay?.displayId ?? null,
+      takeoverActive: Boolean(st.takeoverActive),
+      lastCaller: st.lastCaller || null,
+      activeRequests: Array.isArray(st.activeRequests) ? st.activeRequests : [],
       pid: st.pid ?? null,
     };
   } catch {
@@ -201,8 +469,22 @@ async function probeProfileDaemon(socketPath) {
       tabsCount: 0,
       mode: 'sleeping',
       windowVisible: false,
+      displayId: null,
+      takeoverActive: false,
+      lastCaller: null,
+      activeRequests: [],
       pid: null,
     };
+  }
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
   }
 }
 
@@ -210,11 +492,17 @@ async function stopDaemonAtSocket(socketPath) {
   if (!(await isDaemonAlive(socketPath))) {
     return { stopped: true, alreadyStopped: true, socket: socketPath };
   }
-  const data = await sendRpc(socketPath, 'stop', {}, 15000);
-  // Wait briefly for socket unlink so daemon is fully down before returning.
-  const deadline = Date.now() + 5000;
-  while (Date.now() < deadline && fs.existsSync(socketPath)) {
+  const data = await sendRpc(socketPath, 'stop', {}, 15000, resolveCallerMeta());
+  const pid = Number.isInteger(data?.pid) && data.pid > 0 ? data.pid : null;
+  // Wait for both socket unlink and daemon PID exit so Chrome close & host plist restore complete.
+  const deadline = Date.now() + 10000;
+  while (Date.now() < deadline && (fs.existsSync(socketPath) || (pid && isPidAlive(pid)))) {
     await new Promise((r) => setTimeout(r, 80));
+  }
+  if (fs.existsSync(socketPath) || (pid && isPidAlive(pid))) {
+    throw new Error(
+      `Timed out waiting for daemon shutdown at "${socketPath}"${pid ? ` (pid=${pid} still alive)` : ''}.`,
+    );
   }
   return { ...data, stopped: true, socket: socketPath };
 }
@@ -228,6 +516,7 @@ async function ensureDaemonRunning(profilePaths, daemonFlags = []) {
   fs.mkdirSync(path.dirname(logPath), { recursive: true });
   const logFd = fs.openSync(logPath, 'a');
   const args = [
+    '--max-old-space-size=96',
     DAEMON_ENTRY,
     '--profile-name', name,
     '--socket', socketPath,
@@ -288,6 +577,9 @@ function sanitizeProfileSummary(profile) {
     timezoneId: profile.config.timezoneId,
     locale: profile.config.locale,
     windowSize: profile.config.windowSize,
+    downloadDir: profile.config.downloadDir,
+    themeColor: profile.config.themeColor,
+    prefs: profile.config.prefs,
     notes: profile.config.notes,
     dir: profile.paths.dir,
   };
@@ -324,11 +616,19 @@ async function handleProfileCommand(rest, flags) {
           browserRunning: live.browserRunning,
           tabsCount: live.tabsCount,
           windowVisible: live.windowVisible,
+          displayId: live.displayId,
+          takeoverActive: live.takeoverActive,
+          lastCaller: live.lastCaller,
+          activeRequests: live.activeRequests,
+          socketPath: p.paths.socketPath,
           pid: live.pid,
           proxy: p.config.proxyRedacted,
           timezoneId: p.config.timezoneId,
           locale: p.config.locale,
           windowSize: p.config.windowSize,
+          downloadDir: p.config.downloadDir,
+          themeColor: p.config.themeColor,
+          prefs: p.config.prefs,
           notes: p.config.notes,
           dir: p.paths.dir,
         };
@@ -359,13 +659,24 @@ async function handleProfileCommand(rest, flags) {
     case 'create': {
       const name = args[0];
       if (!name) {
-        throw new Error('Usage: sb profile create <name> [--proxy <url>] [--tz <iana>] [--locale <tag>] [--window-size <WxH>] [--notes <text>] [--use]');
+        throw new Error('Usage: sb profile create <name> [--proxy <url>] [--tz <iana>] [--locale <tag>] [--window-size <WxH>] [--download-dir <path>] [--theme-color <hex>] [--pref <k=v>] [--notes <text>] [--use]');
+      }
+      let initialPrefs = null;
+      if (flags.prefAssignments?.length) {
+        initialPrefs = {};
+        for (const rawAssign of flags.prefAssignments) {
+          const { dotPath, value } = parsePrefAssignment(rawAssign);
+          setPrefByPath(initialPrefs, dotPath, value);
+        }
       }
       const created = createProfile(name, {
         proxy: flags.proxy,
         timezoneId: flags.timezoneId,
         locale: flags.locale,
         windowSize: flags.windowSize,
+        downloadDir: flags.downloadDir,
+        themeColor: flags.themeColor,
+        prefs: initialPrefs,
         notes: flags.notes,
       });
       let active = getActiveProfileName() === created.name;
@@ -390,6 +701,9 @@ async function handleProfileCommand(rest, flags) {
         cfg.timezoneId ? `tz=${cfg.timezoneId}` : null,
         cfg.locale ? `locale=${cfg.locale}` : null,
         cfg.windowSize ? `window=${cfg.windowSize}` : null,
+        cfg.downloadDir ? `downloadDir=${cfg.downloadDir}` : null,
+        cfg.themeColor ? `themeColor=${cfg.themeColor}` : null,
+        cfg.prefs ? `prefs=${Object.keys(cfg.prefs).length} key(s)` : null,
         cfg.notes ? `notes="${cfg.notes}"` : null,
       ].filter(Boolean);
       if (details.length > 0) {
@@ -401,20 +715,40 @@ async function handleProfileCommand(rest, flags) {
     case 'update': {
       const name = args[0];
       if (!name) {
-        throw new Error('Usage: sb profile update <name> [--proxy <url|none>] [--tz <iana|none>] [--locale <tag|none>] [--window-size <WxH|none>] [--notes <text|none>]');
+        throw new Error('Usage: sb profile update <name> [--proxy <url|none>] [--tz <iana|none>] [--locale <tag|none>] [--window-size <WxH|none>] [--download-dir <path|none>] [--theme-color <hex|none>] [--pref <k=v>] [--clear-prefs] [--notes <text|none>]');
       }
+      const validName = validateProfileName(name);
+      const targetPaths = resolveProfilePaths(validName);
       const patch = {};
       if (flags.hasProxy) patch.proxy = flags.proxy;
       if (flags.hasTimezoneId) patch.timezoneId = flags.timezoneId;
       if (flags.hasLocale) patch.locale = flags.locale;
       if (flags.hasWindowSize) patch.windowSize = flags.windowSize;
+      if (flags.hasDownloadDir) patch.downloadDir = flags.downloadDir;
+      if (flags.hasThemeColor) patch.themeColor = flags.themeColor;
       if (flags.hasNotes) patch.notes = flags.notes;
-
-      if (Object.keys(patch).length === 0) {
-        throw new Error('Nothing to update. Provide at least one of: --proxy, --tz, --locale, --window-size, --notes.');
+      if (flags.hasPrefs || flags.prefAssignments?.length || flags.clearPrefs) {
+        patch.hasPrefMutation = true;
       }
 
-      const updated = updateProfile(name, patch);
+      if (Object.keys(patch).length === 0) {
+        throw new Error('Nothing to update. Provide at least one of: --proxy, --tz, --locale, --window-size, --download-dir, --theme-color, --pref, --clear-prefs, --notes.');
+      }
+
+      const updated = await withProfileLease(targetPaths.lockPath, async () => {
+        const finalPatch = { ...patch };
+        delete finalPatch.hasPrefMutation;
+        if (flags.hasPrefs) {
+          const existingProfile = getProfile(validName);
+          const basePrefs = flags.clearPrefs ? {} : { ...(existingProfile.config.prefs || {}) };
+          for (const rawAssign of flags.prefAssignments || []) {
+            const { dotPath, value } = parsePrefAssignment(rawAssign);
+            setPrefByPath(basePrefs, dotPath, value);
+          }
+          finalPatch.prefs = Object.keys(basePrefs).length > 0 ? basePrefs : null;
+        }
+        return updateProfile(validName, finalPatch);
+      });
       const running = await isDaemonAlive(updated.paths.socketPath);
       const payload = {
         updated: updated.name,
@@ -428,7 +762,7 @@ async function handleProfileCommand(rest, flags) {
       console.log(`Updated profile "${updated.name}".`);
       const cfg = updated.config;
       console.log(
-        `  proxy=${cfg.proxyRedacted || '-'}  tz=${cfg.timezoneId || '-'}  locale=${cfg.locale || '-'}  window=${cfg.windowSize || '-'}  notes=${cfg.notes || '-'}`,
+        `  proxy=${cfg.proxyRedacted || '-'}  tz=${cfg.timezoneId || '-'}  locale=${cfg.locale || '-'}  window=${cfg.windowSize || '-'}  downloadDir=${cfg.downloadDir || '-'}  themeColor=${cfg.themeColor || '-'}  notes=${cfg.notes || '-'}`,
       );
       if (running) {
         console.log(`Note: profile "${updated.name}" is currently running; restart it (sb -p ${updated.name} stop) for changes to take effect.`);
@@ -457,6 +791,9 @@ async function handleProfileCommand(rest, flags) {
       }
       const validSrc = validateProfileName(srcName);
       const validDst = validateProfileName(dstName);
+      if (validSrc === validDst) {
+        throw new Error(`Source and destination profiles must be distinct ("${validSrc}").`);
+      }
       if (validSrc === DEFAULT_PROFILE_NAME) {
         ensureDefaultProfile();
       } else if (!profileExists(validSrc)) {
@@ -464,11 +801,16 @@ async function handleProfileCommand(rest, flags) {
       }
 
       const srcPaths = resolveProfilePaths(validSrc);
-      if (await isDaemonAlive(srcPaths.socketPath)) {
-        throw new Error(`Cannot clone running profile "${validSrc}". Stop profile "${validSrc}" first: sb -p ${validSrc} stop`);
-      }
-
-      const cloned = cloneProfile(validSrc, validDst);
+      const dstPaths = resolveProfilePaths(validDst);
+      const sortedLocks = [srcPaths.lockPath, dstPaths.lockPath].sort();
+      const cloned = await withProfileLease(sortedLocks[0], () =>
+        withProfileLease(sortedLocks[1], async () => {
+          if (await isDaemonAlive(srcPaths.socketPath)) {
+            throw new Error(`Cannot clone running profile "${validSrc}". Stop profile "${validSrc}" first: sb -p ${validSrc} stop`);
+          }
+          return cloneProfile(validSrc, validDst);
+        }),
+      );
       const payload = {
         clonedFrom: validSrc,
         name: cloned.name,
@@ -498,12 +840,18 @@ async function handleProfileCommand(rest, flags) {
       }
 
       const paths = resolveProfilePaths(validName);
-      const wasRunning = await isDaemonAlive(paths.socketPath);
+      let wasRunning = await isDaemonAlive(paths.socketPath);
       if (wasRunning) {
         await stopDaemonAtSocket(paths.socketPath);
       }
 
-      const result = deleteProfile(validName, { force: Boolean(flags.force) });
+      const result = await withProfileLease(paths.lockPath, async () => {
+        if (await isDaemonAlive(paths.socketPath)) {
+          wasRunning = true;
+          await stopDaemonAtSocket(paths.socketPath);
+        }
+        return deleteProfile(validName, { force: Boolean(flags.force) });
+      });
       const payload = { ...result, stoppedDaemon: wasRunning };
       if (flags.json) {
         console.log(JSON.stringify(payload, null, 2));
@@ -522,18 +870,189 @@ async function handleProfileCommand(rest, flags) {
   }
 }
 
-async function runDoctor(jsonMode, { noFetch = false } = {}) {
+async function stopAllProfileDaemons() {
+  const profiles = listProfiles();
+  const seenSockets = new Set();
+  const targets = [];
+  for (const p of profiles) {
+    seenSockets.add(p.paths.socketPath);
+    targets.push({ name: p.name, socketPath: p.paths.socketPath });
+  }
+  if (!seenSockets.has(DAEMON_SOCK) && fs.existsSync(DAEMON_SOCK)) {
+    targets.push({ name: 'legacy', socketPath: DAEMON_SOCK });
+  }
+
+  const stoppedNames = [];
+  const results = [];
+  for (const target of targets) {
+    if (await isDaemonAlive(target.socketPath)) {
+      const res = await stopDaemonAtSocket(target.socketPath);
+      stoppedNames.push(target.name);
+      results.push({ profile: target.name, ...res });
+    }
+  }
+  return { stoppedNames, results };
+}
+
+function printKernelHelp() {
+  console.log(`Usage: sb kernel <subcommand> [options]
+
+Subcommands:
+  status [--json]               Show pinned kernel lock version, download sources, and local install status
+  install [--force] [--source auto|primary|fallback] [--progress-json] [--json]
+                                Fetch pinned Google Chrome DMG (dl.google.com primary + GitHub Release fallback)
+  check [--json]                Verify installed Chrome bundle signature, provisioning profile, and SHA-256 digests
+  uninstall [--force] [--json]  Remove managed Google Chrome.app bundle & manifest (preserves profiles, vault & passkeys)
+  path                          Print path to installed Google Chrome binary (exits non-zero if missing)
+`);
+}
+
+async function handleKernelCommand(rest, flags) {
+  const [subcmd = 'status'] = rest;
+  if (subcmd === 'help') {
+    printKernelHelp();
+    return;
+  }
+
+  switch (subcmd) {
+    case 'status': {
+      let lock = null;
+      let lockError = null;
+      try {
+        lock = readKernelLock(KERNEL_LOCK_PATH);
+      } catch (err) {
+        lockError = err?.message || String(err);
+      }
+      const probe = isKernelInstalled({ deep: false });
+      const payload = {
+        ok: probe.ok,
+        installed: probe.ok,
+        kernelDir: KERNEL_DIR,
+        lockPath: KERNEL_LOCK_PATH,
+        lockVersion: lock?.version || null,
+        lockBundleVersion: lock?.bundleVersion || null,
+        lockError,
+        installedVersion: probe.version || null,
+        installedBundleVersion: probe.bundleVersion || null,
+        source: probe.installedFrom || null,
+        installedAt: probe.installedAt || null,
+        path: probe.binary || null,
+        appPath: probe.appPath || null,
+        primaryUrls: lock?.primary?.urls || [],
+        fallbackRepo: lock?.fallback?.repo || null,
+        fallbackTag: lock?.fallback?.tag || null,
+        fallbackParts: lock?.fallback?.parts?.length || 0,
+        error: probe.error || null,
+      };
+      if (flags.json) {
+        console.log(JSON.stringify(payload, null, 2));
+        return;
+      }
+      console.log(`Chrome Kernel Status:`);
+      console.log(`  Lock Version   : ${payload.lockVersion ? `${payload.lockVersion} (build ${payload.lockBundleVersion})` : `MISSING (${lockError})`}`);
+      console.log(`  Lock File      : ${payload.lockPath}`);
+      console.log(`  Kernel Dir     : ${payload.kernelDir}`);
+      console.log(`  Installed      : ${payload.installed ? `yes -> v${payload.installedVersion} (${payload.source || 'cached'})` : `no (${payload.error})`}`);
+      if (payload.path) console.log(`  Binary         : ${payload.path}`);
+      if (payload.fallbackTag) console.log(`  Fallback Mirror: ${payload.fallbackRepo}@${payload.fallbackTag} (${payload.fallbackParts} parts)`);
+      return;
+    }
+
+    case 'install': {
+      const emitProgressJson = Boolean(flags.progressJson);
+      const res = await ensureKernelInstalled({
+        force: Boolean(flags.force),
+        source: flags.source || 'auto',
+        noFetch: Boolean(flags.noFetch),
+        silent: Boolean(flags.json) || emitProgressJson,
+        onProgress: emitProgressJson
+          ? (ev) => process.stderr.write(`${JSON.stringify(ev)}\n`)
+          : null,
+      });
+      if (flags.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(
+          `✅ Chrome kernel ready: v${res.version} (build ${res.bundleVersion}, source=${res.sourceUsed}, downloaded=${res.downloaded}) -> ${res.binary}`,
+        );
+      }
+      return;
+    }
+
+    case 'check': {
+      const status = isKernelInstalled({ deep: true });
+      if (flags.json) {
+        console.log(JSON.stringify(status, null, 2));
+      } else if (status.ok) {
+        console.log(
+          `✅ Chrome kernel OK: v${status.version} (build ${status.bundleVersion}, team=${status.integrity?.teamIdentifier}, inventory=${status.integrity?.bundleInventorySha256?.slice(0, 12)}…)`,
+        );
+        console.log(`   path: ${status.binary}`);
+      } else {
+        console.error(`❌ Chrome kernel check failed: ${status.error}`);
+      }
+      if (!status.ok) process.exit(1);
+      return;
+    }
+
+    case 'uninstall': {
+      let stoppedProfiles = [];
+      if (flags.force) {
+        const stopped = await stopAllProfileDaemons();
+        stoppedProfiles = stopped.stoppedNames;
+      }
+      const res = await uninstallKernel();
+      const payload = { ...res, stoppedProfiles };
+      if (flags.json) {
+        console.log(JSON.stringify(payload, null, 2));
+      } else if (res.uninstalled) {
+        console.log(`✅ Uninstalled Chrome kernel at ${res.kernelDir} (profiles, vault & passkeys preserved).`);
+      } else {
+        console.log(`Chrome kernel was not installed at ${res.kernelDir}.`);
+      }
+      return;
+    }
+
+    case 'path': {
+      const status = isKernelInstalled({ deep: false });
+      if (!status.ok || !status.binary) {
+        throw new Error(status.error || 'Chrome kernel is not installed. Run "sb kernel install".');
+      }
+      console.log(status.binary);
+      return;
+    }
+
+    default:
+      throw new Error(`Unknown kernel subcommand "${subcmd}". Run "sb kernel help" for usage.`);
+  }
+}
+
+async function runDoctor(jsonMode, opts = {}) {
   const allProfiles = listProfiles();
   const activeProfileName = getActiveProfileName();
   const activePaths = resolveProfilePaths();
 
   const report = {
     ok: true,
+    packaged: IS_PACKAGED,
     node: process.version,
     platform: `${process.platform}/${process.arch}`,
     pkgRoot: PKG_ROOT,
-    cft: { ok: false, path: null, version: null, revision: null },
-    releaseAssets: { ok: true, items: [], error: null },
+    assetRoot: ASSET_ROOT,
+    stateRoot: STATE_ROOT,
+    socketRoot: SOCKET_ROOT,
+    kernelDir: KERNEL_DIR,
+    kernel: {
+      ok: false,
+      engine: 'chrome',
+      path: null,
+      version: null,
+      bundleVersion: null,
+      bundleId: null,
+      teamIdentifier: null,
+      hasProvisioningProfile: false,
+      error: null,
+    },
     vdisplay: {
       ok: process.platform !== 'darwin',
       required: process.platform === 'darwin',
@@ -558,62 +1077,157 @@ async function runDoctor(jsonMode, { noFetch = false } = {}) {
       required: process.platform === 'darwin',
       ok: process.platform !== 'darwin',
       output: null,
-      sealedResources: null,
-      teamIdentifier: null,
+      kernel: null,
+      outerApp: null,
+    },
+    engineGuard: {
+      required: process.platform === 'darwin',
+      ok: process.platform !== 'darwin',
+      path: ENGINE_GUARD_BIN,
+      sizeBytes: null,
+      policy: null,
+    },
+    hostPlist: {
+      ok: true,
+      leakedBefore: false,
+      autoReconciled: false,
+      lastRunAppBundlePath: null,
     },
   };
 
-  // 0. Ensure local git hooks (.githooks) are wired and release-hosted CfT assets are present.
-  installGitHooks({ quiet: true });
-  try {
-    if (noFetch) {
-      const inspected = await inspectExternalAssets({ verifyHash: true });
-      report.releaseAssets = { ok: inspected.ok, items: inspected.assets, error: null };
-      if (!inspected.ok) report.ok = false;
-    } else {
-      const synced = await ensureExternalAssets({ verifyHash: true, quiet: jsonMode });
-      report.releaseAssets = { ok: synced.ok, skipped: Boolean(synced.skipped), items: synced.assets, error: null };
+  // 1. Auto-fetch pinned Chrome kernel if missing (unless --no-fetch), then verify manifest & executable
+  let fetchError = null;
+  if (!opts.noFetch && !isKernelInstalled({ deep: false }).ok) {
+    try {
+      await ensureKernelInstalled({ silent: Boolean(jsonMode) });
+    } catch (err) {
+      fetchError = err?.message || String(err);
     }
+  }
+
+  let resolvedKernel = null;
+  let lockVersion = null;
+  try {
+    lockVersion = readKernelLock(KERNEL_LOCK_PATH).version;
+  } catch { /* ignore */ }
+  try {
+    resolvedKernel = resolveBundledKernel();
+    const kernelBundle = findAppBundle(resolvedKernel.binary);
+    const profPresent = process.platform !== 'darwin' || hasProvisioningProfile(kernelBundle);
+    report.kernel = {
+      ok: Boolean(kernelBundle) && profPresent,
+      engine: resolvedKernel.engine,
+      path: resolvedKernel.binary,
+      version: resolvedKernel.version,
+      bundleVersion: resolvedKernel.bundleVersion,
+      lockVersion,
+      lockPath: KERNEL_LOCK_PATH,
+      bundleId: resolvedKernel.bundleId,
+      teamIdentifier: resolvedKernel.teamIdentifier,
+      hasProvisioningProfile: profPresent,
+      bundleInventorySha256: resolvedKernel.bundleInventorySha256 || null,
+      error: !kernelBundle
+        ? 'kernel binary not inside a .app bundle'
+        : (!profPresent ? 'missing Contents/embedded.provisionprofile' : null),
+    };
   } catch (err) {
-    report.releaseAssets = { ok: false, items: [], error: err?.message || String(err) };
+    report.kernel.lockVersion = lockVersion;
+    report.kernel.lockPath = KERNEL_LOCK_PATH;
+    report.kernel.error = fetchError || err?.message || String(err);
+  }
+  if (!report.kernel.ok) report.ok = false;
+
+  // 1b. Signature & cryptographic integrity (macOS): verify nested genuine Chrome bundle (EQHXZ8M8AV)
+  // and, when packaged, verify outer StealthBrowser.app (3K364SBQT3).
+  if (process.platform === 'darwin' && report.kernel.ok) {
+    const kernelBundle = findAppBundle(report.kernel.path);
+    const integrity = verifyKernelBundleIntegrity(kernelBundle, resolvedKernel);
+    const kernelSigOk = integrity.ok;
+
+    report.codesign.kernel = {
+      ok: kernelSigOk,
+      appBundle: kernelBundle,
+      identifier: integrity.identifier,
+      teamIdentifier: integrity.teamIdentifier,
+      sealedResources: integrity.sealedResources,
+      hasProvisioningProfile: integrity.hasProvisioningProfile,
+      hasWebAuthnEntitlement: integrity.hasWebAuthnEntitlement,
+      provisionProfileSha256: integrity.provisionProfileSha256,
+      mainBinarySha256: integrity.mainBinarySha256,
+      widevineSha256: integrity.widevineSha256,
+      bundleInventorySha256: integrity.bundleInventorySha256,
+      output: kernelSigOk ? null : (integrity.error || integrity.signatureOutput?.split('\n')[0] || 'integrity check failed'),
+    };
+
+    let outerSigOk = true;
+    if (IS_PACKAGED) {
+      const outerApp = findAppBundle(ASSET_ROOT);
+      if (outerApp) {
+        const ov = verifySignature(outerApp);
+        const osig = describeSignature(outerApp);
+        outerSigOk = ov.ok && osig.teamIdentifier === '3K364SBQT3';
+        report.codesign.outerApp = {
+          ok: outerSigOk,
+          appBundle: outerApp,
+          identifier: osig.identifier,
+          teamIdentifier: osig.teamIdentifier,
+          sealedResources: osig.sealedResources,
+          output: ov.ok ? null : ov.output.split('\n')[0],
+        };
+      } else {
+        outerSigOk = false;
+        report.codesign.outerApp = { ok: false, output: 'outer StealthBrowser.app not found' };
+      }
+    }
+
+    report.codesign.ok = kernelSigOk && outerSigOk;
+    if (!report.codesign.ok) {
+      report.codesign.output = report.codesign.kernel.output
+        || report.codesign.outerApp?.output
+        || 'codesign or team check failed';
+      report.ok = false;
+    }
+  } else if (process.platform === 'darwin') {
+    report.codesign = {
+      required: true,
+      ok: false,
+      output: report.kernel.error || 'skipped (Chrome kernel missing)',
+      kernel: null,
+      outerApp: null,
+    };
     report.ok = false;
   }
 
-  // 1. Check ./runtime/cft/
-  try {
-    if (fs.existsSync(CFT_MANIFEST_PATH)) {
-      const m = JSON.parse(fs.readFileSync(CFT_MANIFEST_PATH, 'utf8'));
-      const abs = path.isAbsolute(m.binary) ? m.binary : path.resolve(PKG_ROOT, m.binary);
-      if (isExecutable(abs)) {
-        report.cft = { ok: true, path: abs, version: m.version || null, revision: m.revision || null };
-      }
-    }
-  } catch { /* handled below */ }
-  if (!report.cft.ok) report.ok = false;
+  // 1c. Check ./runtime/bin/engine-guard, forced Chrome enterprise policies, and host plist hygiene
+  if (process.platform === 'darwin') {
+    const guardPresent = hasEngineGuardBinary();
+    const policy = guardPresent ? checkForcedChromePolicy() : null;
+    report.engineGuard = {
+      required: true,
+      ok: guardPresent,
+      path: ENGINE_GUARD_BIN,
+      sizeBytes: guardPresent ? fs.statSync(ENGINE_GUARD_BIN).size : null,
+      policy,
+    };
+    if (!guardPresent) report.ok = false;
 
-  // 1b. Signature integrity (macOS): upstream CfT is linker-signed and fails --strict.
-  //     Must stay properly sealed, otherwise a CfT upgrade silently regressed the bundle.
-  if (process.platform === 'darwin' && report.cft.ok && report.releaseAssets.ok) {
-    const appBundle = findAppBundle(report.cft.path);
-    if (appBundle) {
-      const v = verifySignature(appBundle);
-      const sig = describeSignature(appBundle);
-      report.codesign = {
-        required: true,
-        ok: v.ok,
-        output: v.ok ? null : v.output.split('\n')[0],
-        sealedResources: sig.sealedResources,
-        teamIdentifier: sig.teamIdentifier,
-        appBundle,
-      };
-      if (!v.ok) report.ok = false;
-    } else {
-      report.codesign = { required: true, ok: false, output: 'not inside a .app bundle' };
-      report.ok = false;
+    const kernelBundle = report.kernel.path ? findAppBundle(report.kernel.path) : null;
+    const beforeHostPath = readHostChromeBundlePath();
+    const leakedBefore = Boolean(beforeHostPath && isStealthBrowserChromePath(beforeHostPath, kernelBundle));
+    let autoReconciled = false;
+    if (leakedBefore) {
+      const rec = reconcileHostChromePlist(kernelBundle, HOST_PLIST_JOURNAL_PATH);
+      autoReconciled = Boolean(rec?.restored);
     }
-  } else if (process.platform === 'darwin' && !report.releaseAssets.ok) {
-    report.codesign = { required: true, ok: false, output: 'skipped (release asset missing or invalid)' };
-    report.ok = false;
+    const afterHostPath = readHostChromeBundlePath();
+    const leakedAfter = Boolean(afterHostPath && isStealthBrowserChromePath(afterHostPath, kernelBundle));
+    report.hostPlist = {
+      ok: !leakedAfter,
+      leakedBefore,
+      autoReconciled,
+      lastRunAppBundlePath: afterHostPath,
+    };
+    if (!report.hostPlist.ok) report.ok = false;
   }
 
   // 2. Check ./runtime/bin/vdisplay (macOS)
@@ -667,24 +1281,21 @@ async function runDoctor(jsonMode, { noFetch = false } = {}) {
   } else {
     const icon = (v) => (v ? '✅' : '❌');
     console.log(`stealth-browser doctor (${report.platform}, Node ${report.node})\n`);
-    console.log(`${icon(report.cft.ok)} Bundled CfT     : ${report.cft.ok ? `${report.cft.version} (rev ${report.cft.revision}) -> ${report.cft.path}` : `MISSING / not executable (see ${CFT_MANIFEST_PATH})`}`);
-    if (report.releaseAssets.items.length > 0 || !report.releaseAssets.ok) {
-      if (report.releaseAssets.ok) {
-        const summary = report.releaseAssets.items
-          .map((a) => `${path.basename(a.path)} (${((a.size ?? a.actualSize ?? 0) / (1024 * 1024)).toFixed(1)} MiB, ${a.status || 'verified'})`)
-          .join(', ');
-        console.log(`✅ Release asset   : ${summary}`);
-      } else {
-        const reason = report.releaseAssets.error
-          || report.releaseAssets.items.filter((a) => !a.ok).map((a) => `${path.basename(a.path)}: ${a.reason}`).join(', ');
-        console.log(`❌ Release asset   : ${reason}  → fix: npm run fetch-cft`);
-      }
-    }
+    console.log(`${icon(report.kernel.ok)} Chrome Kernel     : ${report.kernel.ok ? `${report.kernel.version} (build ${report.kernel.bundleVersion}) -> ${report.kernel.path}` : `${report.kernel.error || 'MISSING'} (see ${KERNEL_MANIFEST_PATH})`}`);
     if (report.codesign.required) {
-      if (report.codesign.ok) {
-        console.log(`✅ codesign --strict: ${report.codesign.sealedResources}`);
+      const k = report.codesign.kernel;
+      if (k?.ok) {
+        console.log(`✅ Kernel codesign   : team=${k.teamIdentifier}, embedded.provisionprofile=present, ${k.sealedResources}`);
       } else {
-        console.log(`❌ codesign --strict: ${report.codesign.output}  → fix: npm run resign`);
+        console.log(`❌ Kernel codesign   : ${report.codesign.output || k?.output || 'failed'}  → fix: sb kernel install --force`);
+      }
+      if (IS_PACKAGED && report.codesign.outerApp) {
+        const o = report.codesign.outerApp;
+        if (o.ok) {
+          console.log(`✅ Outer app codesign: team=${o.teamIdentifier}, ${o.sealedResources}`);
+        } else {
+          console.log(`❌ Outer app codesign: ${o.output || `team=${o.teamIdentifier}`}`);
+        }
       }
     }
     if (report.vdisplay.required) {
@@ -692,6 +1303,13 @@ async function runDoctor(jsonMode, { noFetch = false } = {}) {
       console.log(`${icon(report.vdisplay.ok)} macOS vdisplay  : ${report.vdisplay.ok ? `${report.vdisplay.path} (${kb})` : report.vdisplay.error}`);
     } else {
       console.log(`➖ macOS vdisplay  : skipped on ${process.platform}`);
+    }
+    if (report.engineGuard.required) {
+      const kb = report.engineGuard.sizeBytes ? `${Math.round(report.engineGuard.sizeBytes / 1024)}KB` : '-';
+      console.log(`${icon(report.engineGuard.ok)} macOS guard     : ${report.engineGuard.ok ? `${report.engineGuard.path} (${kb})` : 'MISSING binary'}`);
+      const forced = report.engineGuard.policy?.forcedKeys || [];
+      console.log(`${forced.length > 0 ? '⚠️ ' : '✅'} Chrome policies : ${forced.length > 0 ? `forced [${forced.join(', ')}]` : 'none forced'}`);
+      console.log(`${icon(report.hostPlist.ok)} Host Chrome plist: ${report.hostPlist.lastRunAppBundlePath || '(unset)'}${report.hostPlist.autoReconciled ? ' (auto-reconciled)' : ''}`);
     }
     console.log(`${icon(report.playwrightCore.ok)} patchright-core : ${report.playwrightCore.ok ? `v${report.playwrightCore.version} (Runtime.enable patched)` : 'MISSING (run: npm install)'}`);
     console.log(`ℹ️  Profiles        : ${report.profiles.total} total, active="${report.profiles.active}"${report.profiles.running ? ` (${report.profiles.running} running)` : ''}`);
@@ -738,16 +1356,28 @@ function parseFlags(rawArgs) {
     }
 
     if (opt === '--json') flags.json = true;
-    else if (opt === '--headless') flags.headless = true;
+    else if (opt === '--headless') {
+      throw new Error(
+        'Option "--headless" has been removed. StealthBrowser runs headed Chrome in offscreen virtual-display mode by default, or pass "--visible" for foreground desktop mode.',
+      );
+    }
     else if (opt === '--visible') flags.visible = true;
     else if (opt === '--full' || opt === '--full-page') flags.fullPage = true;
     else if (opt === '--fingerprint') flags.fingerprint = true;
     else if (opt === '--local') flags.local = true;
+    else if (opt === '--strict') flags.strict = true;
     else if (opt === '--no-fetch') flags.noFetch = true;
+    else if (opt === '--progress-json') flags.progressJson = true;
     else if (opt === '--foreground') flags.foreground = true;
     else if (opt === '--all') flags.all = true;
     else if (opt === '--use') flags.use = true;
     else if (opt === '--force' || opt === '-f') flags.force = true;
+    else if (opt === '--clear-prefs') { flags.clearPrefs = true; flags.hasPrefs = true; }
+    else if (opt === '--pass-stdin') flags.passStdin = true;
+    else if (opt === '--save') flags.save = true;
+    else if (opt === '--no-vault') flags.noVault = true;
+    else if (opt === '--no-passkey') flags.noPasskey = true;
+    else if (opt === '--no-auto-show') flags.noAutoShow = true;
     else if (opt === '-h' || opt === '--help') flags.help = true;
     else if (opt === '-p' || opt === '--profile') {
       const { value, consumed } = takeValue(opt, inlineVal, i + 1);
@@ -773,6 +1403,22 @@ function parseFlags(rawArgs) {
       if (consumed) i++;
       flags.windowSize = value;
       flags.hasWindowSize = true;
+    } else if (opt === '--download-dir') {
+      const { value, consumed } = takeValue(opt, inlineVal, i + 1);
+      if (consumed) i++;
+      flags.downloadDir = value;
+      flags.hasDownloadDir = true;
+    } else if (opt === '--theme-color') {
+      const { value, consumed } = takeValue(opt, inlineVal, i + 1);
+      if (consumed) i++;
+      flags.themeColor = value;
+      flags.hasThemeColor = true;
+    } else if (opt === '--pref') {
+      const { value, consumed } = takeValue(opt, inlineVal, i + 1);
+      if (consumed) i++;
+      if (!flags.prefAssignments) flags.prefAssignments = [];
+      flags.prefAssignments.push(value);
+      flags.hasPrefs = true;
     } else if (opt === '--notes') {
       const { value, consumed } = takeValue(opt, inlineVal, i + 1);
       if (consumed) i++;
@@ -786,10 +1432,22 @@ function parseFlags(rawArgs) {
       const { value, consumed } = takeValue(opt, inlineVal, i + 1);
       if (consumed) i++;
       flags.proto = value;
+    } else if (opt === '--source') {
+      const { value, consumed } = takeValue(opt, inlineVal, i + 1);
+      if (consumed) i++;
+      flags.source = value;
     } else if (opt === '--idle-ms') {
       const { value, consumed } = takeValue(opt, inlineVal, i + 1);
       if (consumed) i++;
       flags.idleMs = parseNumberFlag(opt, value, { positive: true });
+    } else if (opt === '--max-active-tabs') {
+      const { value, consumed } = takeValue(opt, inlineVal, i + 1);
+      if (consumed) i++;
+      flags.maxActiveTabs = parseNumberFlag(opt, value, { positive: true });
+    } else if (opt === '--keep') {
+      const { value, consumed } = takeValue(opt, inlineVal, i + 1);
+      if (consumed) i++;
+      flags.keep = parseNumberFlag(opt, value, { positive: true });
     } else if (opt === '--timeout') {
       const { value, consumed } = takeValue(opt, inlineVal, i + 1);
       if (consumed) i++;
@@ -818,6 +1476,50 @@ function parseFlags(rawArgs) {
       const { value, consumed } = takeValue(opt, inlineVal, i + 1);
       if (consumed) i++;
       flags.height = parseNumberFlag(opt, value, { positive: true });
+    } else if (opt === '--user') {
+      const { value, consumed } = takeValue(opt, inlineVal, i + 1);
+      if (consumed) i++;
+      flags.user = value;
+    } else if (opt === '--pass') {
+      const { value, consumed } = takeValue(opt, inlineVal, i + 1);
+      if (consumed) i++;
+      flags.pass = value;
+    } else if (opt === '--totp') {
+      const { value, consumed } = takeValue(opt, inlineVal, i + 1);
+      if (consumed) i++;
+      flags.totp = value;
+    } else if (opt === '--totp-secret') {
+      const { value, consumed } = takeValue(opt, inlineVal, i + 1);
+      if (consumed) i++;
+      flags.totpSecret = value;
+    } else if (opt === '--user-sel') {
+      const { value, consumed } = takeValue(opt, inlineVal, i + 1);
+      if (consumed) i++;
+      flags.userSel = value;
+    } else if (opt === '--pass-sel') {
+      const { value, consumed } = takeValue(opt, inlineVal, i + 1);
+      if (consumed) i++;
+      flags.passSel = value;
+    } else if (opt === '--totp-sel') {
+      const { value, consumed } = takeValue(opt, inlineVal, i + 1);
+      if (consumed) i++;
+      flags.totpSel = value;
+    } else if (opt === '--submit-sel') {
+      const { value, consumed } = takeValue(opt, inlineVal, i + 1);
+      if (consumed) i++;
+      flags.submitSel = value;
+    } else if (opt === '--rp-id') {
+      const { value, consumed } = takeValue(opt, inlineVal, i + 1);
+      if (consumed) i++;
+      flags.rpId = value;
+    } else if (opt === '--url') {
+      const { value, consumed } = takeValue(opt, inlineVal, i + 1);
+      if (consumed) i++;
+      flags.url = value;
+    } else if (opt === '--title') {
+      const { value, consumed } = takeValue(opt, inlineVal, i + 1);
+      if (consumed) i++;
+      flags.title = value;
     } else {
       positional.push(a);
     }
@@ -840,7 +1542,9 @@ function printResult(cmd, data, jsonMode) {
   }
   if (cmd === 'tabs') {
     for (const t of data.tabs) {
-      console.log(`${t.active ? '*' : ' '} [${t.index}] ${t.title || '(untitled)'} — ${t.url}`);
+      const tags = [t.state === 'suspended' ? 'suspended' : 'active'];
+      if (t.pinned) tags.push('pinned');
+      console.log(`${t.active ? '*' : ' '} [${t.index}] [${tags.join(',')}] ${t.title || '(untitled)'} — ${t.url}`);
     }
     return;
   }
@@ -851,9 +1555,18 @@ async function main() {
   const { positional, flags } = parseFlags(process.argv.slice(2));
   const [cmd, ...rest] = positional;
 
-  if (!cmd || cmd === 'help' || (flags.help && cmd !== 'profile')) {
+  if (!cmd || cmd === 'help' || (flags.help && !['profile', 'vault', 'passkey', 'kernel'].includes(cmd))) {
     printHelp();
     process.exit(0);
+  }
+
+  if (cmd === 'kernel') {
+    if (flags.help) {
+      printKernelHelp();
+      return;
+    }
+    await handleKernelCommand(rest, flags);
+    return;
   }
 
   if (cmd === 'profile') {
@@ -865,44 +1578,49 @@ async function main() {
     return;
   }
 
+  if (cmd === 'vault') {
+    if (flags.help) {
+      printVaultHelp();
+      return;
+    }
+    await handleVaultCommand(rest, flags);
+    return;
+  }
+
+  if (cmd === 'passkey' && rest[0] !== 'enroll') {
+    if (flags.help) {
+      printPasskeyHelp();
+      return;
+    }
+    await handlePasskeyLocalCommand(rest, flags);
+    return;
+  }
+
   if (cmd === 'doctor') {
     if (flags.fingerprint) {
+      if (!flags.noFetch) {
+        await ensureKernelInstalled({ silent: Boolean(flags.json) });
+      }
       const { runFingerprint } = await import('../src/fingerprint.mjs');
-      const { passed, failed, skipped } = await runFingerprint({
-        headless: Boolean(flags.headless),
+      const summary = await runFingerprint({
         remote: !flags.local,
+        strict: Boolean(flags.strict),
         json: Boolean(flags.json),
       });
-      if (!flags.json) {
-        console.log(`\n${failed ? '❌' : '✅'} ${passed} passed, ${failed} failed, ${skipped} skipped${skipped ? '  (⏭️  = site unreachable, not counted)' : ''}`);
+      if (flags.json) {
+        console.log(JSON.stringify(summary, null, 2));
+      } else {
+        const { passed, failed, skipped } = summary;
+        console.log(`\n${summary.ok ? '✅' : '❌'} ${passed} passed, ${failed} failed, ${skipped} skipped${skipped ? '  (⏭️  = site unreachable)' : ''}`);
       }
-      process.exit(failed ? 1 : 0);
+      process.exit(summary.ok ? 0 : 1);
     }
     await runDoctor(Boolean(flags.json), { noFetch: Boolean(flags.noFetch) });
     return;
   }
 
   if (cmd === 'stop' && flags.all) {
-    const profiles = listProfiles();
-    const seenSockets = new Set();
-    const targets = [];
-    for (const p of profiles) {
-      seenSockets.add(p.paths.socketPath);
-      targets.push({ name: p.name, socketPath: p.paths.socketPath });
-    }
-    if (!seenSockets.has(DAEMON_SOCK) && fs.existsSync(DAEMON_SOCK)) {
-      targets.push({ name: 'legacy', socketPath: DAEMON_SOCK });
-    }
-
-    const stoppedNames = [];
-    const results = [];
-    for (const target of targets) {
-      if (await isDaemonAlive(target.socketPath)) {
-        const res = await stopDaemonAtSocket(target.socketPath);
-        stoppedNames.push(target.name);
-        results.push({ profile: target.name, ...res });
-      }
-    }
+    const { stoppedNames, results } = await stopAllProfileDaemons();
 
     const payload = {
       stoppedAll: true,
@@ -931,6 +1649,9 @@ async function main() {
         running: false,
         browserRunning: false,
         windowVisible: false,
+        tabsCount: 0,
+        activeTabsCount: 0,
+        suspendedTabsCount: 0,
         ramBytes: 0,
         socket: profilePaths.socketPath,
         config: {
@@ -938,6 +1659,9 @@ async function main() {
           timezoneId: targetProfile.config.timezoneId,
           locale: targetProfile.config.locale,
           windowSize: targetProfile.config.windowSize,
+          downloadDir: targetProfile.config.downloadDir,
+          themeColor: targetProfile.config.themeColor,
+          prefs: targetProfile.config.prefs,
         },
       };
       console.log(JSON.stringify(stopped, null, 2));
@@ -955,9 +1679,9 @@ async function main() {
   }
 
   const daemonFlags = [];
-  if (flags.headless) daemonFlags.push('--headless');
   if (flags.visible) daemonFlags.push('--visible');
   if (flags.idleMs) daemonFlags.push('--idle-ms', String(flags.idleMs));
+  if (flags.maxActiveTabs) daemonFlags.push('--max-active-tabs', String(flags.maxActiveTabs));
 
   if (cmd === 'watch' || cmd === 'view') {
     if (flags.proto && flags.proto !== 'ansi' && flags.proto !== 'kitty') {
@@ -974,10 +1698,15 @@ async function main() {
     return;
   }
 
+  let rpcCmd = cmd;
   let params = { timeout: flags.timeout };
   switch (cmd) {
     case 'start':
-      params = { headless: flags.headless, visible: flags.visible, idleMs: flags.idleMs };
+      params = {
+        visible: flags.visible,
+        idleMs: flags.idleMs,
+        ...(flags.maxActiveTabs !== undefined ? { maxActiveTabs: flags.maxActiveTabs } : {}),
+      };
       break;
     case 'show':
       params = {
@@ -994,6 +1723,9 @@ async function main() {
     case 'goto':
       params = { url: rest[0], waitUntil: flags.waitUntil, timeout: flags.timeout };
       break;
+    case 'open-external':
+      params = { url: rest[0], waitUntil: flags.waitUntil, timeout: flags.timeout };
+      break;
     case 'new-tab':
       params = { url: rest[0] || 'about:blank', background: !flags.foreground, waitUntil: flags.waitUntil };
       break;
@@ -1002,6 +1734,16 @@ async function main() {
       break;
     case 'close-tab':
       params = { index: rest[0] };
+      break;
+    case 'pin':
+    case 'unpin':
+      params = { index: rest[0] };
+      break;
+    case 'trim':
+      params = {
+        ...(flags.keep !== undefined ? { keep: flags.keep } : {}),
+        force: Boolean(flags.force),
+      };
       break;
     case 'tabs':
     case 'back':
@@ -1042,15 +1784,59 @@ async function main() {
     case 'cookies':
       params = { urls: rest };
       break;
+    case 'login': {
+      if (flags.passStdin && flags.pass !== undefined) {
+        throw new Error('Pass either --pass or --pass-stdin, not both.');
+      }
+      const pass = flags.passStdin ? readPasswordFromStdin() : flags.pass;
+      params = {
+        user: flags.user,
+        pass,
+        totp: flags.totp,
+        totpSecret: flags.totpSecret,
+        save: Boolean(flags.save),
+        useVault: !flags.noVault,
+        usePasskey: !flags.noPasskey,
+        autoShow: !flags.noAutoShow,
+        userSelector: flags.userSel,
+        passSelector: flags.passSel,
+        totpSelector: flags.totpSel,
+        submitSelector: flags.submitSel,
+        timeout: flags.timeout,
+      };
+      break;
+    }
+    case 'passkey': {
+      if (flags.help) {
+        printPasskeyHelp();
+        return;
+      }
+      rpcCmd = 'passkey-enroll';
+      params = { rpId: flags.rpId, timeout: flags.timeout };
+      break;
+    }
     default:
       throw new Error(`Unknown command "${cmd}". Run "sb --help" for usage.`);
   }
 
+  // Ensure pinned Chrome kernel is installed & verified before starting daemon or launching Chrome.
+  await ensureKernelInstalled({
+    noFetch: Boolean(flags.noFetch),
+    silent: Boolean(flags.json),
+  });
+
   // Lazy-start daemon for any valid browser command.
   await ensureDaemonRunning(profilePaths, daemonFlags);
 
-  const data = await sendRpc(profilePaths.socketPath, cmd, params, Math.max(60000, (flags.timeout || 0) + 15000));
-  printResult(cmd, data, Boolean(flags.json));
+  const defaultRpcTimeout = rpcCmd === 'passkey-enroll' ? 110000 : 60000;
+  const data = await sendRpc(
+    profilePaths.socketPath,
+    rpcCmd,
+    params,
+    Math.max(defaultRpcTimeout, (flags.timeout || 0) + 15000),
+    resolveCallerMeta(),
+  );
+  printResult(rpcCmd, data, Boolean(flags.json));
 }
 
 main().catch((err) => {

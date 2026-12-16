@@ -1,15 +1,14 @@
-// index.mjs — Bundled Chrome for Testing launcher with macOS virtual-display background headed
-// mode, normal Chrome UA-CH alignment across all targets, and CDP gap-fills.
+// index.mjs — Bundled genuine Google Chrome kernel launcher with macOS virtual-display
+// background headed mode, Keychain-backed Passkeys, and CDP gap-fills.
 //
 // Single-kernel architecture:
-//   * Strictly resolves the locked Chrome for Testing binary inside ./runtime/cft/ (never scans
-//     host Chrome installations or accepts browser-selection env vars).
-//   * On macOS, defaults to headed mode on an offscreen CGVirtualDisplay (./runtime/bin/vdisplay),
+//   * Strictly resolves the locked genuine Google Chrome binary inside ./browser/kernel/
+//     (packaged: Contents/Helpers/browser/kernel/) without scanning host Chrome or accepting
+//     browser-selection env vars.
+//   * On macOS, defaults to headed mode on an offscreen CGVirtualDisplay (vdisplay),
 //     delivering genuine headed Chrome behavior (Metal GPU, Display P3, Retina DPR=2, real window
-//     chrome) without stealing user focus or appearing on the main display.
-//   * Aligns CfT's HTTP & JS User-Agent + Client Hints (Google Chrome + Chromium GREASE brands +
-//     formFactors: ['Desktop'] + host platformVersion/arch) across pages, popups, OOPIFs,
-//     DedicatedWorkers, SharedWorkers, and ServiceWorkers via a browser-level CDP session.
+//     chrome, Touch ID / Apple Passkeys / Chrome Sync) without stealing user focus or appearing on
+//     the main display.
 //   * Exposes CDP gap-fills on top of patchright-core (Playwright-compatible API with the
 //     Runtime.enable leak patched out, so CDP-console detectors stay green):
 //       - createBackgroundTab(ctx, url)  -> Target.createTarget({ url, background: true })
@@ -18,18 +17,33 @@
 //       - hideBrowserWindow(ctx)         -> Browser.setWindowBounds back to offscreen virtual display
 
 import { chromium } from 'patchright-core';
+import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
   RUNTIME_DIR,
-  CFT_DIR,
+  KERNEL_DIR,
   VDISPLAY_BIN,
-  resolveBundledCft,
+  HOST_PLIST_JOURNAL_PATH,
+  ensureSecureDir,
+  resolveBundledKernel,
   hasVdisplayBinary,
 } from './src/runtime.mjs';
-import { ensureExternalAssets } from './src/cft-assets.mjs';
+import {
+  applyManagedPreferences,
+  beginHostChromePlistTransaction,
+  reconcileHostChromePlist,
+  endHostChromePlistTransaction,
+} from './src/chrome-prefs.mjs';
+import { findAppBundle, unregisterFromLaunchServices } from './src/codesign.mjs';
+import {
+  checkForcedChromePolicy,
+  inspectProcess,
+  startEngineWatchdog,
+  excludeFromTimeMachine,
+} from './src/engine-guard.mjs';
 import { startVirtualDisplay, activatePid } from './src/vdisplay.mjs';
 
 const COMMA_MERGED_SWITCHES = new Set([
@@ -43,9 +57,10 @@ const DEFAULT_WINDOW_WIDTH = 1440;
 const DEFAULT_WINDOW_HEIGHT = 900;
 const DEFAULT_WINDOW_SIZE = `${DEFAULT_WINDOW_WIDTH},${DEFAULT_WINDOW_HEIGHT}`;
 
-// Host-faithful switch pruning: strip fingerprintable Playwright default flags while keeping
-// operational stability switches (--password-store=basic, --use-mock-keychain, --no-first-run,
-// --no-default-browser-check, --disable-infobars, etc.).
+// Host-faithful switch pruning: strip fingerprintable Playwright default flags and
+// anti-Passkey / anti-extension flags (--use-mock-keychain, --password-store=basic,
+// --disable-sync, --disable-extensions) so Keychain Touch ID, Apple iCloud Passkeys,
+// Google Cloud Passkeys, and Web Store extensions work cleanly.
 const HOST_FAITHFUL_IGNORE_ARGS = [
   '--enable-automation',
   '--disable-popup-blocking',
@@ -56,28 +71,124 @@ const HOST_FAITHFUL_IGNORE_ARGS = [
   '--disable-breakpad',
   '--metrics-recording-only',
   '--unsafely-disable-devtools-self-xss-warnings',
+  '--use-mock-keychain',
+  '--password-store=basic',
+  '--disable-sync',
+  '--disable-extensions',
 ];
 
-// Minimal --disable-features set required for patchright-core stability on CfT.
+// Minimal --disable-features set required for patchright-core stability.
 const MINIMAL_DISABLED_FEATURES = [
   'AvoidUnnecessaryBeforeUnloadCheckSync',
   'DestroyProfileOnBrowserClose',
   'PaintHolding',
   'AvoidCorsURLLoaderRestartOnRedirect',
-  'MediaRouter', // avoid macOS Firewall prompt on unsigned CfT builds
 ];
 
-const OVERRIDE_TARGET_TYPES = new Set([
-  'page',
-  'iframe',
-  'worker',
-  'shared_worker',
-  'service_worker',
-]);
-
-const VERSION_TIMEOUT_MS = 5000;
+const VERSION_TIMEOUT_MS = 15000;
 const versionCache = new Map();
-let cachedPlatformVersion;
+let lastLaunchGeneration = 0;
+
+const CHROME_SAFE_ENV_KEYS = [
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'SHELL',
+  'TMPDIR',
+  'LANG',
+  'LC_ALL',
+  'LC_CTYPE',
+  'TERM',
+  'COLORTERM',
+  'DISPLAY',
+  'XPC_FLAGS',
+  'XPC_SERVICE_NAME',
+  '__CF_USER_TEXT_ENCODING',
+  'COMMAND_MODE',
+  'MallocNanoZone',
+  'SSH_AUTH_SOCK',
+];
+
+export function buildScopedChromeEnv(crashpadDir = null, extraEnv = null) {
+  const scoped = {};
+  for (const key of CHROME_SAFE_ENV_KEYS) {
+    const val = process.env[key];
+    if (typeof val === 'string') {
+      scoped[key] = val;
+    }
+  }
+  if (extraEnv && typeof extraEnv === 'object') {
+    for (const [key, val] of Object.entries(extraEnv)) {
+      if (typeof val === 'string') {
+        scoped[key] = val;
+      }
+    }
+  }
+  if (crashpadDir) {
+    scoped.BREAKPAD_DUMP_LOCATION = path.resolve(crashpadDir);
+  }
+  return scoped;
+}
+
+function nextLaunchGeneration() {
+  const now = Date.now();
+  lastLaunchGeneration = now > lastLaunchGeneration ? now : lastLaunchGeneration + 1;
+  return lastLaunchGeneration;
+}
+
+function isLocalSingletonHost(lockHost) {
+  if (!lockHost) return false;
+  const host = os.hostname();
+  if (lockHost === host) return true;
+  const stripLocal = (h) => h.replace(/\.local\.?$/i, '').toLowerCase();
+  return stripLocal(lockHost) === stripLocal(host);
+}
+
+function healStaleSingletonLocks(userDataDir) {
+  if (typeof userDataDir !== 'string' || !userDataDir.trim()) return;
+  const lockPath = path.join(userDataDir, 'SingletonLock');
+  let st = null;
+  try {
+    st = fs.lstatSync(lockPath);
+  } catch (err) {
+    if (err?.code === 'ENOENT') return;
+    throw err;
+  }
+
+  let target = null;
+  if (st.isSymbolicLink()) {
+    try {
+      target = fs.readlinkSync(lockPath);
+    } catch {
+      target = null;
+    }
+  }
+  const match = target ? target.match(/^(.+)-(\d+)$/) : null;
+  if (match) {
+    const [, lockHost, pidStr] = match;
+    if (!isLocalSingletonHost(lockHost)) {
+      throw new Error(
+        `Refusing to remove SingletonLock "${lockPath}" owned by remote host "${lockHost}".`,
+      );
+    }
+    const pid = Number.parseInt(pidStr, 10);
+    const info = inspectProcess(pid);
+    const looksLikeChrome = !info.executablePath
+      || /Chrome/i.test(path.basename(info.executablePath));
+    if (info.alive && looksLikeChrome) {
+      throw new Error(
+        `Profile userDataDir "${userDataDir}" is already in use by Chrome pid=${pid}. Stop it first.`,
+      );
+    }
+  }
+
+  for (const name of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) {
+    try {
+      fs.rmSync(path.join(userDataDir, name), { force: true });
+    } catch { /* ignore */ }
+  }
+}
 
 function readBinaryVersion(bin) {
   let cacheKey = null;
@@ -103,110 +214,17 @@ function readBinaryVersion(bin) {
       throw new Error(`Timed out after ${VERSION_TIMEOUT_MS}ms reading version from "${bin}"`);
     }
     const stderr = typeof err?.stderr === 'string' ? err.stderr.trim().slice(0, 200) : '';
-    throw new Error(`Failed to read CfT version from "${bin}": ${err?.message || err}${stderr ? ` (${stderr})` : ''}`);
+    throw new Error(`Failed to read Chrome kernel version from "${bin}": ${err?.message || err}${stderr ? ` (${stderr})` : ''}`);
   }
 
   const m = out.match(/(\d+)\.(\d+)\.(\d+)\.(\d+)/);
   if (!m) {
-    throw new Error(`Cannot parse CfT version from "${out}"`);
+    throw new Error(`Cannot parse Chrome kernel version from "${out}"`);
   }
 
   const info = { full: m[0], major: m[1], out };
   if (cacheKey) versionCache.set(cacheKey, info);
   return { ...info };
-}
-
-function getHostPlatformVersion() {
-  if (cachedPlatformVersion !== undefined) return cachedPlatformVersion;
-  if (process.platform === 'darwin') {
-    try {
-      const ver = execFileSync('sw_vers', ['-productVersion'], {
-        encoding: 'utf8',
-        timeout: 2000,
-        stdio: ['ignore', 'pipe', 'ignore'],
-      }).trim();
-      cachedPlatformVersion = /^\d+(\.\d+)*$/.test(ver) ? ver : '';
-    } catch {
-      cachedPlatformVersion = '';
-    }
-  } else if (process.platform === 'win32') {
-    const parts = os.release().split('.').map(Number);
-    const build = parts[2] || 0;
-    cachedPlatformVersion = build >= 22000 ? '15.0.0' : '10.0.0';
-  } else {
-    cachedPlatformVersion = '';
-  }
-  return cachedPlatformVersion;
-}
-
-function buildReducedUserAgent(major, platform = process.platform) {
-  const osToken = platform === 'darwin'
-    ? 'Macintosh; Intel Mac OS X 10_15_7'
-    : platform === 'win32'
-      ? 'Windows NT 10.0; Win64; x64'
-      : 'X11; Linux x86_64';
-  return `Mozilla/5.0 (${osToken}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
-}
-
-// Mirrors Chromium's GenerateBrandVersionList so GREASE brand, version, and slot permutation
-// match genuine desktop Google Chrome for the given major version.
-function buildBrandLists(major, full) {
-  const seed = Number.parseInt(major, 10) || 120;
-  const greasyChars = [' ', '(', ':', '-', '.', '/', ')', ';', '=', '?', '_'];
-  const greasedVersions = ['8', '99', '24'];
-  const orders = [
-    [0, 1, 2],
-    [0, 2, 1],
-    [1, 0, 2],
-    [1, 2, 0],
-    [2, 0, 1],
-    [2, 1, 0],
-  ];
-  const greaseBrand = `Not${greasyChars[seed % greasyChars.length]}A${greasyChars[(seed + 1) % greasyChars.length]}Brand`;
-  const greaseVersion = greasedVersions[seed % greasedVersions.length];
-  const order = orders[seed % orders.length];
-
-  const shortItems = [
-    { brand: greaseBrand, version: greaseVersion },
-    { brand: 'Chromium', version: String(major) },
-    { brand: 'Google Chrome', version: String(major) },
-  ];
-  const fullItems = [
-    { brand: greaseBrand, version: `${greaseVersion}.0.0.0` },
-    { brand: 'Chromium', version: String(full) },
-    { brand: 'Google Chrome', version: String(full) },
-  ];
-  const brands = new Array(3);
-  const fullVersionList = new Array(3);
-  for (let i = 0; i < 3; i++) {
-    brands[order[i]] = shortItems[i];
-    fullVersionList[order[i]] = fullItems[i];
-  }
-  return { brands, fullVersionList };
-}
-
-function buildUserAgentMetadata(major, full) {
-  const { brands, fullVersionList } = buildBrandLists(major, full);
-  const platform = process.platform === 'darwin'
-    ? 'macOS'
-    : process.platform === 'win32'
-      ? 'Windows'
-      : 'Linux';
-  const architecture = process.arch === 'arm64' || process.arch === 'arm' ? 'arm' : 'x86';
-  const bitness = process.arch === 'ia32' || process.arch === 'arm' ? '32' : '64';
-  return {
-    brands,
-    fullVersionList,
-    fullVersion: String(full),
-    platform,
-    platformVersion: getHostPlatformVersion(),
-    architecture,
-    model: '',
-    mobile: false,
-    bitness,
-    wow64: false,
-    formFactors: ['Desktop'],
-  };
 }
 
 function isPlainObject(val) {
@@ -292,268 +310,24 @@ function hasSwitch(args, switchName) {
   return args.some((a) => a.toLowerCase().startsWith(prefix));
 }
 
-// Minimal prototype-preserving init script: no-op when native & CDP signals are already aligned.
-function stealthInit({ major, full, brands: expectedBrands, fullVersionList: expectedFullVersionList, chromeRuntimeShim }) {
-  const define = (obj, prop, desc) => {
-    try { Object.defineProperty(obj, prop, desc); } catch { /* ignore */ }
-  };
-
-  if (navigator.webdriver !== false) {
-    if (Object.prototype.hasOwnProperty.call(navigator, 'webdriver')) {
-      try { delete navigator.webdriver; } catch { /* ignore */ }
-    }
-    const wdDesc = Object.getOwnPropertyDescriptor(Navigator.prototype, 'webdriver');
-    const getter = wdDesc?.get
-      ? new Proxy(wdDesc.get, {
-          apply(target, thisArg, args) {
-            Reflect.apply(target, thisArg, args);
-            return false;
-          },
-        })
-      : function webdriver() { return false; };
-    define(Navigator.prototype, 'webdriver', {
-      configurable: true,
-      enumerable: wdDesc ? wdDesc.enumerable : true,
-      get: getter,
-    });
-  }
-
-  if (chromeRuntimeShim) {
-    if (typeof window.chrome === 'undefined') {
-      define(window, 'chrome', { configurable: true, enumerable: true, writable: true, value: {} });
-    }
-    if (window.chrome && !window.chrome.runtime) {
-      define(window.chrome, 'runtime', { configurable: true, enumerable: true, writable: true, value: {} });
-    }
-  }
-
-  // Defense-in-depth Client Hints fallback for any popup that briefly races CDP attachment.
-  const uad = navigator.userAgentData;
-  const rawBrands = Array.isArray(uad?.brands) ? uad.brands : [];
-  const hasGoogleChrome = rawBrands.some((b) => b.brand === 'Google Chrome');
-  const hasHeadless = rawBrands.some((b) => /headless/i.test(b.brand));
-  if (uad && typeof uad.getHighEntropyValues === 'function' && (!hasGoogleChrome || hasHeadless)) {
-    const uadProto = Object.getPrototypeOf(uad);
-    const brandsDesc = uadProto && Object.getOwnPropertyDescriptor(uadProto, 'brands');
-    const toJSONDesc = uadProto && Object.getOwnPropertyDescriptor(uadProto, 'toJSON');
-    const ghevDesc = uadProto && Object.getOwnPropertyDescriptor(uadProto, 'getHighEntropyValues');
-
-    if (brandsDesc?.get && brandsDesc.configurable && toJSONDesc?.value && ghevDesc?.value) {
-      const list = Array.isArray(expectedBrands) && expectedBrands.length > 0
-        ? expectedBrands.map((b) => ({ brand: String(b.brand), version: String(b.version) }))
-        : [
-            { brand: 'Google Chrome', version: String(major) },
-            { brand: 'Not/A)Brand', version: '8' },
-            { brand: 'Chromium', version: String(major) },
-          ];
-      const fullList = Array.isArray(expectedFullVersionList) && expectedFullVersionList.length > 0
-        ? expectedFullVersionList.map((b) => ({ brand: String(b.brand), version: String(b.version) }))
-        : list.map((b) => ({
-            brand: b.brand,
-            version: b.brand === 'Google Chrome' || b.brand === 'Chromium'
-              ? String(full)
-              : (b.version.includes('.') ? b.version : `${b.version}.0.0.0`),
-          }));
-
-      const frozenBrands = Object.freeze(list.map((b) => Object.freeze({ brand: b.brand, version: b.version })));
-      const cloneBrands = (arr) => arr.map((b) => ({ brand: b.brand, version: b.version }));
-
-      define(uadProto, 'brands', {
-        configurable: true,
-        enumerable: brandsDesc.enumerable,
-        get: new Proxy(brandsDesc.get, {
-          apply(target, thisArg, args) {
-            Reflect.apply(target, thisArg, args);
-            return frozenBrands;
-          },
-        }),
-      });
-
-      if (toJSONDesc.configurable) {
-        define(uadProto, 'toJSON', {
-          configurable: true,
-          enumerable: toJSONDesc.enumerable,
-          writable: toJSONDesc.writable,
-          value: new Proxy(toJSONDesc.value, {
-            apply(target, thisArg, args) {
-              const res = Reflect.apply(target, thisArg, args);
-              return { ...res, brands: cloneBrands(frozenBrands) };
-            },
-          }),
-        });
-      }
-
-      if (ghevDesc.configurable) {
-        define(uadProto, 'getHighEntropyValues', {
-          configurable: true,
-          enumerable: ghevDesc.enumerable,
-          writable: ghevDesc.writable,
-          value: new Proxy(ghevDesc.value, {
-            apply(target, thisArg, args) {
-              return Reflect.apply(target, thisArg, args).then((values) => {
-                const out = { ...values, brands: cloneBrands(frozenBrands) };
-                if (Array.isArray(values.fullVersionList)) {
-                  out.fullVersionList = cloneBrands(fullList);
-                }
-                if ('uaFullVersion' in values && !values.uaFullVersion) {
-                  out.uaFullVersion = String(full);
-                }
-                if (Array.isArray(values.formFactors) && values.formFactors.length === 0) {
-                  out.formFactors = ['Desktop'];
-                }
-                return out;
-              });
-            },
-          }),
-        });
-      }
-    }
-  }
-}
-
-async function attachBrowserCdpBridge(ctx, overrideParams) {
+async function attachBrowserCdpBridge(ctx) {
   const browser = typeof ctx.browser === 'function' ? ctx.browser() : null;
   if (!browser || typeof browser.newBrowserCDPSession !== 'function') {
     throw new Error('patchright-core browser.newBrowserCDPSession() is required');
   }
 
   const bcdp = await browser.newBrowserCDPSession();
-  let nextId = 1;
   let closed = false;
-  const pendingMsgs = new Map();
-  const nonFlatByTarget = new Map();
-  const targetByNonFlatSid = new Map();
-  const inFlightJobs = new Set();
 
-  const rejectSessionMessages = (sessionId, reason) => {
-    for (const [id, entry] of pendingMsgs) {
-      if (!sessionId || entry.sessionId === sessionId) {
-        pendingMsgs.delete(id);
-        entry.reject(new Error(reason));
-      }
-    }
-  };
-
-  bcdp.on('Target.receivedMessageFromTarget', ({ message }) => {
-    try {
-      const parsed = JSON.parse(message);
-      if (parsed.id && pendingMsgs.has(parsed.id)) {
-        const entry = pendingMsgs.get(parsed.id);
-        pendingMsgs.delete(parsed.id);
-        if (parsed.error) entry.reject(new Error(parsed.error.message || 'CDP error'));
-        else entry.resolve(parsed.result);
-      }
-    } catch { /* ignore */ }
-  });
-
-  const sendToNonFlat = (sessionId, method, params = {}) => {
-    if (closed) return Promise.reject(new Error('Browser CDP session closed'));
-    const id = nextId++;
-    return new Promise((resolve, reject) => {
-      pendingMsgs.set(id, { sessionId, resolve, reject });
-      bcdp.send('Target.sendMessageToTarget', {
-        sessionId,
-        message: JSON.stringify({ id, method, params }),
-      }).catch((err) => {
-        pendingMsgs.delete(id);
-        reject(err);
-      });
-    });
-  };
-
-  const ensureTargetOverridden = (targetId, type) => {
-    if (!overrideParams || closed || !OVERRIDE_TARGET_TYPES.has(type)) return Promise.resolve();
-    const existing = nonFlatByTarget.get(targetId);
-    if (existing) return existing;
-
-    const job = (async () => {
-      const { sessionId: nonFlatSid } = await bcdp.send('Target.attachToTarget', {
-        targetId,
-        flatten: false,
-      });
-      targetByNonFlatSid.set(nonFlatSid, targetId);
-      await sendToNonFlat(nonFlatSid, 'Emulation.setUserAgentOverride', overrideParams);
-      return nonFlatSid;
-    })().catch(() => {
-      nonFlatByTarget.delete(targetId);
-    });
-
-    nonFlatByTarget.set(targetId, job);
-    inFlightJobs.add(job);
-    job.finally(() => { inFlightJobs.delete(job); });
-    return job;
-  };
-
-  if (overrideParams) {
-    bcdp.on('Target.attachedToTarget', ({ sessionId, targetInfo }) => {
-      if (closed) return;
-      if (nonFlatByTarget.has(targetInfo.targetId)) return;
-
-      const job = (async () => {
-        try {
-          await ensureTargetOverridden(targetInfo.targetId, targetInfo.type);
-        } finally {
-          if (!targetByNonFlatSid.has(sessionId) && !closed) {
-            await bcdp.send('Target.detachFromTarget', { sessionId }).catch(() => {});
-          }
-        }
-      })();
-      inFlightJobs.add(job);
-      job.finally(() => { inFlightJobs.delete(job); });
-    });
-
-    bcdp.on('Target.detachedFromTarget', ({ sessionId, targetId }) => {
-      rejectSessionMessages(sessionId, 'Target detached');
-      const mappedTarget = targetByNonFlatSid.get(sessionId);
-      if (mappedTarget) {
-        targetByNonFlatSid.delete(sessionId);
-        nonFlatByTarget.delete(mappedTarget);
-      } else if (targetId) {
-        nonFlatByTarget.delete(targetId);
-      }
-    });
-
-    bcdp.on('Target.targetDestroyed', ({ targetId }) => {
-      nonFlatByTarget.delete(targetId);
-    });
-
-    await bcdp.send('Target.setAutoAttach', {
-      autoAttach: true,
-      waitForDebuggerOnStart: false,
-      flatten: true,
-    });
-    if (inFlightJobs.size > 0) {
-      await Promise.allSettled([...inFlightJobs]);
-    }
-  }
-
-  const waitForInFlight = async () => {
-    if (inFlightJobs.size > 0) {
-      await Promise.allSettled([...inFlightJobs]);
-    }
-  };
-
-  // Wrap ctx.newPage so any in-flight UA-CH override settles before newPage() resolves.
-  const origNewPage = ctx.newPage.bind(ctx);
-  ctx.newPage = async (...pageArgs) => {
-    const page = await origNewPage(...pageArgs);
-    await waitForInFlight();
-    return page;
-  };
-
-  // CDP gap-fill #1: create a tab in the background without stealing window focus.
-  // Create it at about:blank first so the UA-CH override lands BEFORE the first real navigation
-  // request (otherwise a background tab's first HTTP request would leak bare "Chromium" brands).
+  // CDP gap-fill #1: open a tab in the background without stealing window focus.
   const createBackgroundTab = async (url = 'about:blank') => {
     if (closed) throw new Error('BrowserContext is closed');
     const targetPromise = ctx.waitForEvent('page', { timeout: 15000 });
-    const { targetId } = await bcdp.send('Target.createTarget', {
+    await bcdp.send('Target.createTarget', {
       url: 'about:blank',
       background: true,
     });
     const page = await targetPromise;
-    await ensureTargetOverridden(targetId, 'page');
-    await waitForInFlight();
     if (url && url !== 'about:blank') {
       await page.goto(url, { waitUntil: 'domcontentloaded' });
     }
@@ -566,40 +340,36 @@ async function attachBrowserCdpBridge(ctx, overrideParams) {
     await bcdp.send('Browser.close').catch(() => {});
   };
 
-  const cleanup = () => {
-    if (closed) return;
-    closed = true;
-    rejectSessionMessages(null, 'BrowserContext closed');
-    nonFlatByTarget.clear();
-    targetByNonFlatSid.clear();
-    inFlightJobs.clear();
-  };
-
   return {
     bcdp,
     createBackgroundTab,
     sendBrowserClose,
     detach: async () => {
-      cleanup();
+      if (closed) return;
+      closed = true;
       await bcdp.detach().catch(() => {});
     },
   };
 }
 
 /**
- * Return metadata about the package-local bundled Chrome for Testing binary and vdisplay helper.
+ * Return metadata about the bundled genuine Google Chrome kernel and vdisplay helper.
  */
 export function browserInfo() {
-  const cft = resolveBundledCft();
-  const v = readBinaryVersion(cft.binary);
+  const kernel = resolveBundledKernel();
+  const v = readBinaryVersion(kernel.binary);
   return {
-    binary: cft.binary,
-    revision: cft.revision,
+    engine: kernel.engine,
+    product: kernel.product,
+    binary: kernel.binary,
     version: v.full,
     major: v.major,
-    product: v.out,
+    bundleVersion: kernel.bundleVersion,
+    bundleId: kernel.bundleId,
+    teamIdentifier: kernel.teamIdentifier,
+    out: v.out,
     runtimeDir: RUNTIME_DIR,
-    cftDir: CFT_DIR,
+    kernelDir: KERNEL_DIR,
     vdisplayAvailable: hasVdisplayBinary(),
     vdisplayBinary: hasVdisplayBinary() ? VDISPLAY_BIN : null,
   };
@@ -672,17 +442,16 @@ export async function hideBrowserWindow(ctx) {
 }
 
 /**
- * Launch the bundled ./runtime/cft/ Chrome for Testing persistent context.
+ * Launch the bundled genuine Google Chrome kernel persistent context in headed mode
+ * (default offscreen virtual-display background mode, or foreground desktop with visible: true).
  *
  * @param {string} userDataDir                 Profile directory ("" for temporary profile).
  * @param {object} [opts]
- * @param {boolean} [opts.headless=false]      Force headless mode (skips virtual display).
  * @param {boolean} [opts.visible=false]       Show headed window on main desktop (skips virtual display).
- * @param {boolean} [opts.virtualDisplay]      Defaults to true on macOS when headed & !visible.
+ * @param {boolean} [opts.virtualDisplay]      Defaults to true on macOS when !visible.
  * @param {string|{width:number,height:number}|null|false} [opts.windowSize]
  * @param {string} [opts.vdisplayName]         Optional virtual display label (macOS).
  * @param {number} [opts.vdisplaySerial]       Optional 32-bit uint virtual display serial (macOS).
- * @param {boolean} [opts.chromeRuntimeShim=false]
  * @param {string[]} [opts.args=[]]
  * @param {object} [opts.contextOptions={}]
  */
@@ -695,19 +464,25 @@ export async function launch(userDataDir, opts = {}) {
   }
 
   const {
-    headless = false,
+    headless,
     visible = false,
     virtualDisplay,
     windowSize,
     vdisplayName,
     vdisplaySerial,
-    chromeRuntimeShim = false,
+    downloadDir = null,
+    crashpadDir = null,
+    themeColor = undefined,
+    preferences = null,
     args = [],
     contextOptions = {},
   } = opts;
 
   if (!isPlainObject(contextOptions)) throw new TypeError('opts.contextOptions must be a plain object');
-  if (typeof chromeRuntimeShim !== 'boolean') throw new TypeError('opts.chromeRuntimeShim must be a boolean');
+  if (typeof visible !== 'boolean') throw new TypeError('opts.visible must be a boolean');
+  if (crashpadDir !== undefined && crashpadDir !== null && (typeof crashpadDir !== 'string' || crashpadDir.includes('\0'))) {
+    throw new TypeError('opts.crashpadDir must be a valid path string');
+  }
   if (vdisplayName !== undefined && vdisplayName !== null && typeof vdisplayName !== 'string') {
     throw new TypeError('opts.vdisplayName must be a string');
   }
@@ -727,6 +502,7 @@ export async function launch(userDataDir, opts = {}) {
     ignoreDefaultArgs: ctxIgnoreDefaultArgs,
     executablePath: _ignoredExecPath,
     channel: _ignoredChannel,
+    env: ctxEnv,
     headless: ctxHeadless,
     ...restContextOptions
   } = contextOptions;
@@ -742,24 +518,51 @@ export async function launch(userDataDir, opts = {}) {
     throw new TypeError('contextOptions.ignoreDefaultArgs must be a boolean or string[]');
   }
 
-  // Ensure release-hosted CfT assets (e.g. 245MB Framework Mach-O) are fetched & verified,
-  // then strictly use package-local ./runtime/cft/ binary.
-  await ensureExternalAssets({ quiet: false });
-  const cft = resolveBundledCft();
-  const v = readBinaryVersion(cft.binary);
+  const hasHeadlessFlag = (list) => Array.isArray(list) && list.some((raw) => {
+    const norm = String(raw).trim().toLowerCase();
+    return norm === '--headless' || norm.startsWith('--headless=');
+  });
+  if (headless === true || ctxHeadless === true || hasHeadlessFlag(args) || hasHeadlessFlag(ctxArgs)) {
+    throw new Error(
+      'Headless mode has been removed; StealthBrowser runs genuine headed Chrome in offscreen virtual-display mode by default, or foreground desktop mode with visible: true.',
+    );
+  }
 
-  const effectiveHeadless = ctxHeadless ?? headless;
-  if (typeof effectiveHeadless !== 'boolean') {
-    throw new TypeError('headless must be a boolean');
+  // Strictly resolve the locked Chrome kernel binary from browser/kernel/ (or Contents/Helpers/browser/kernel/).
+  const kernel = resolveBundledKernel();
+  const v = readBinaryVersion(kernel.binary);
+  const kernelBundle = findAppBundle(kernel.binary);
+  const policyCheck = checkForcedChromePolicy();
+  if (policyCheck?.hasForcedPolicy) {
+    console.warn(
+      `[stealth-browser] Warning: forced com.google.Chrome policy keys detected: ${policyCheck.forcedKeys.join(', ')}`,
+    );
+  }
+
+  const trimmedUserDataDir = userDataDir.trim();
+  const effectiveCrashpadDir = crashpadDir
+    ? path.resolve(crashpadDir)
+    : (trimmedUserDataDir
+        ? (path.basename(path.resolve(trimmedUserDataDir)) === 'user-data-chrome'
+            ? path.join(path.dirname(path.resolve(trimmedUserDataDir)), 'crashpad')
+            : path.join(path.resolve(trimmedUserDataDir), '.crashpad'))
+        : path.join(os.tmpdir(), `sb-crashpad-${process.pid}-${crypto.randomUUID().slice(0, 8)}`));
+
+  ensureSecureDir(effectiveCrashpadDir);
+  excludeFromTimeMachine(effectiveCrashpadDir);
+
+  if (trimmedUserDataDir) {
+    healStaleSingletonLocks(trimmedUserDataDir);
+    applyManagedPreferences(trimmedUserDataDir, { downloadDir, preferences, themeColor });
   }
 
   const useVirtualDisplay = virtualDisplay !== undefined
-    ? Boolean(virtualDisplay) && !effectiveHeadless
-    : (!effectiveHeadless && !visible && hasVdisplayBinary());
+    ? (Boolean(virtualDisplay) && !visible)
+    : (!visible && hasVdisplayBinary());
 
   const parsedWindow = parseWindowSize(
     windowSize === undefined
-      ? (effectiveHeadless || useVirtualDisplay ? DEFAULT_WINDOW_SIZE : null)
+      ? (useVirtualDisplay ? DEFAULT_WINDOW_SIZE : null)
       : windowSize,
   );
 
@@ -784,26 +587,13 @@ export async function launch(userDataDir, opts = {}) {
     `--disable-features=${disabledFeatures.join(',')}`,
     ...(parsedWindow ? [`--window-size=${parsedWindow.str}`] : []),
     ...(vdisplayHandle ? [`--window-position=${vdisplayHandle.x},${vdisplayHandle.y}`] : []),
-    ...(effectiveHeadless && parsedWindow
-      ? [`--screen-info={${parsedWindow.width}x${parsedWindow.height}}`]
-      : []),
     '--no-first-run',
     '--no-default-browser-check',
   ];
 
-  let mergedArgs = mergeArgs([baseArgs, args, ctxArgs]);
+  const mergedArgs = mergeArgs([baseArgs, args, ctxArgs]);
 
-  const callerProvidedUA = Boolean(restContextOptions.userAgent) || hasSwitch(mergedArgs, '--user-agent');
-  const reducedUa = callerProvidedUA ? null : buildReducedUserAgent(v.major);
-
-  if (!callerProvidedUA && effectiveHeadless) {
-    mergedArgs = mergeArgs([mergedArgs, [`--user-agent=${reducedUa}`]]);
-  }
-
-  const baseIgnoreDefaultArgs = [...HOST_FAITHFUL_IGNORE_ARGS];
-  if (process.platform === 'darwin' || !effectiveHeadless) {
-    baseIgnoreDefaultArgs.push('--enable-unsafe-swiftshader');
-  }
+  const baseIgnoreDefaultArgs = [...HOST_FAITHFUL_IGNORE_ARGS, '--enable-unsafe-swiftshader'];
   if (hasSwitch(mergedArgs, '--load-extension') && !baseIgnoreDefaultArgs.includes('--disable-extensions')) {
     baseIgnoreDefaultArgs.push('--disable-extensions');
   }
@@ -819,50 +609,92 @@ export async function launch(userDataDir, opts = {}) {
     acceptDownloads: true,
     ...(process.platform === 'darwin' ? { chromiumSandbox: true } : {}),
     ...restContextOptions,
-    executablePath: cft.binary,
-    headless: effectiveHeadless,
+    env: buildScopedChromeEnv(effectiveCrashpadDir, ctxEnv),
+    executablePath: kernel.binary,
+    headless: false,
     ignoreDefaultArgs,
     args: mergedArgs,
+  };
+
+  const plistSessionId = crypto.randomUUID();
+  beginHostChromePlistTransaction(plistSessionId, kernelBundle, HOST_PLIST_JOURNAL_PATH);
+
+  let plistEnded = false;
+  const finalizeHostPlistTransaction = () => {
+    if (plistEnded) return;
+    plistEnded = true;
+    try {
+      endHostChromePlistTransaction(plistSessionId, kernelBundle, HOST_PLIST_JOURNAL_PATH);
+    } catch { /* ignore */ }
   };
 
   let ctx;
   try {
     ctx = await chromium.launchPersistentContext(userDataDir, launchOptions);
   } catch (err) {
+    finalizeHostPlistTransaction();
+    if (kernelBundle) unregisterFromLaunchServices(kernelBundle);
     if (vdisplayHandle) await vdisplayHandle.stop().catch(() => {});
     throw err;
   }
 
+  reconcileHostChromePlist(kernelBundle, HOST_PLIST_JOURNAL_PATH);
+  const browserPid = trimmedUserDataDir ? readChromeBrowserPid(trimmedUserDataDir) : null;
+  const browserProcInfo = browserPid ? inspectProcess(browserPid) : null;
+  const browserGeneration = nextLaunchGeneration();
+  const watchdog = browserPid
+    ? await startEngineWatchdog({
+        daemonPid: process.pid,
+        browserPid,
+        browserExe: kernel.binary,
+        browserStartSec: browserProcInfo?.startSec ?? undefined,
+        browserPgid: browserProcInfo?.pgid ?? undefined,
+        vdisplayPid: vdisplayHandle?.pid ?? undefined,
+        journalPath: HOST_PLIST_JOURNAL_PATH,
+      }).catch(() => null)
+    : null;
+
+  const hostRestoreTimers = new Set();
+  const scheduleHostPlistRestore = (delayMs) => {
+    const timer = setTimeout(() => {
+      hostRestoreTimers.delete(timer);
+      try {
+        reconcileHostChromePlist(kernelBundle, HOST_PLIST_JOURNAL_PATH);
+      } catch { /* ignore */ }
+    }, delayMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    hostRestoreTimers.add(timer);
+  };
+  for (const delayMs of [1200, 3000, 5500]) {
+    scheduleHostPlistRestore(delayMs);
+  }
+
+  const clearAndRestoreHostPlist = () => {
+    for (const timer of hostRestoreTimers) {
+      clearTimeout(timer);
+    }
+    hostRestoreTimers.clear();
+    finalizeHostPlistTransaction();
+  };
+
   try {
-    const overrideParams = callerProvidedUA
-      ? null
-      : {
-          userAgent: reducedUa,
-          userAgentMetadata: buildUserAgentMetadata(v.major, v.full),
-          ...(typeof restContextOptions.locale === 'string' && restContextOptions.locale
-            ? { acceptLanguage: restContextOptions.locale }
-            : {}),
-        };
-
-    const bridge = await attachBrowserCdpBridge(ctx, overrideParams);
-
-    const { brands, fullVersionList } = buildBrandLists(v.major, v.full);
-    await ctx.addInitScript(stealthInit, {
-      major: v.major,
-      full: v.full,
-      brands,
-      fullVersionList,
-      chromeRuntimeShim,
-    });
+    const bridge = await attachBrowserCdpBridge(ctx);
 
     let closing = false;
     const origClose = ctx.close.bind(ctx);
     const closeGracefully = async () => {
       if (closing) return;
       closing = true;
+      for (const timer of hostRestoreTimers) {
+        clearTimeout(timer);
+      }
+      hostRestoreTimers.clear();
       await bridge.sendBrowserClose().catch(() => {});
       await bridge.detach().catch(() => {});
       await origClose().catch(() => {});
+      await watchdog?.stop().catch(() => {});
+      clearAndRestoreHostPlist();
+      if (kernelBundle) unregisterFromLaunchServices(kernelBundle);
       if (vdisplayHandle) {
         await vdisplayHandle.stop().catch(() => {});
         vdisplayHandle = null;
@@ -874,32 +706,50 @@ export async function launch(userDataDir, opts = {}) {
     };
 
     ctx.once('close', () => {
+      if (closing) return;
+      closing = true;
       bridge.detach().catch(() => {});
+      watchdog?.stop().catch(() => {});
+      clearAndRestoreHostPlist();
+      if (kernelBundle) unregisterFromLaunchServices(kernelBundle);
       if (vdisplayHandle) {
         vdisplayHandle.stop().catch(() => {});
         vdisplayHandle = null;
       }
     });
 
-    const getLivePageForWindow = async (preferredPage) => {
-      if (preferredPage && typeof preferredPage.isClosed === 'function' && !preferredPage.isClosed()) {
-        return preferredPage;
+    const getWindowTargets = async (preferredPage = null) => {
+      let live = ctx.pages().filter((p) => !p.isClosed());
+      if (live.length === 0) {
+        const created = await bridge.createBackgroundTab('about:blank');
+        live = [created];
       }
-      const live = ctx.pages().filter((p) => !p.isClosed());
-      if (live.length > 0) return live[0];
-      return bridge.createBackgroundTab('about:blank');
+      const orderedPages = preferredPage && live.includes(preferredPage)
+        ? [preferredPage, ...live.filter((p) => p !== preferredPage)]
+        : live;
+
+      const windows = new Map();
+      for (const page of orderedPages) {
+        const pageCdp = await ctx.newCDPSession(page).catch(() => null);
+        if (!pageCdp) continue;
+        try {
+          const { windowId } = await pageCdp.send('Browser.getWindowForTarget');
+          if (windowId !== undefined && !windows.has(windowId)) {
+            windows.set(windowId, page);
+          }
+        } catch {
+          // Ignore closing targets.
+        } finally {
+          await pageCdp.detach().catch(() => {});
+        }
+      }
+      if (windows.size === 0) {
+        throw new Error('Could not resolve any Chrome browser window via CDP.');
+      }
+      return windows;
     };
 
-    const moveWindowToBounds = async ({ left, top, width, height }, preferredPage = null) => {
-      const page = await getLivePageForWindow(preferredPage);
-      const pageCdp = await ctx.newCDPSession(page);
-      let windowId;
-      try {
-        ({ windowId } = await pageCdp.send('Browser.getWindowForTarget'));
-      } finally {
-        await pageCdp.detach().catch(() => {});
-      }
-
+    const moveSingleWindowToBounds = async (windowId, { left, top, width, height }) => {
       const { bounds: currentBounds } = await bridge.bcdp.send('Browser.getWindowBounds', { windowId });
       if (currentBounds?.windowState && currentBounds.windowState !== 'normal') {
         await bridge.bcdp.send('Browser.setWindowBounds', {
@@ -919,7 +769,30 @@ export async function launch(userDataDir, opts = {}) {
       });
 
       const { bounds: verifiedBounds } = await bridge.bcdp.send('Browser.getWindowBounds', { windowId });
-      return { windowId, verifiedBounds, page };
+      return verifiedBounds;
+    };
+
+    const moveAllWindowsToBounds = async (targetBounds, preferredPage = null) => {
+      const windows = await getWindowTargets(preferredPage);
+      let primaryResult = null;
+      const movedWindowIds = [];
+      for (const [windowId, page] of windows.entries()) {
+        const verifiedBounds = await moveSingleWindowToBounds(windowId, targetBounds).catch(() => null);
+        if (verifiedBounds) {
+          movedWindowIds.push(windowId);
+          if (!primaryResult) {
+            primaryResult = { windowId, verifiedBounds, page };
+          }
+        }
+      }
+      if (!primaryResult) {
+        throw new Error('Failed to move Chrome browser window bounds.');
+      }
+      return {
+        ...primaryResult,
+        windowIds: movedWindowIds,
+        windowsMoved: movedWindowIds.length,
+      };
     };
 
     const showWindow = async (showOpts = {}) => {
@@ -938,13 +811,14 @@ export async function launch(userDataDir, opts = {}) {
       const width = resolveBoundInt(showOpts.width, Math.min(vd.width, 1280), { positive: true });
       const height = resolveBoundInt(showOpts.height, Math.min(vd.height, 820), { positive: true });
 
-      const { windowId, verifiedBounds, page } = await moveWindowToBounds(
+      const { windowId, windowIds, windowsMoved, verifiedBounds, page } = await moveAllWindowsToBounds(
         { left, top, width, height },
         showOpts.page || null,
       );
       await page.bringToFront().catch(() => {});
-      const chromePid = readChromeBrowserPid(userDataDir);
+      const chromePid = browserPid || readChromeBrowserPid(userDataDir);
       const activated = chromePid ? activatePid(chromePid) : false;
+      scheduleHostPlistRestore(600);
 
       ctx.__stealth.windowVisible = true;
       ctx.__stealth.mode = 'virtual-display (visible)';
@@ -952,6 +826,8 @@ export async function launch(userDataDir, opts = {}) {
       return {
         visible: true,
         windowId,
+        windowIds,
+        windowsMoved,
         bounds: verifiedBounds,
         activated,
       };
@@ -965,12 +841,13 @@ export async function launch(userDataDir, opts = {}) {
         );
       }
 
-      const { windowId, verifiedBounds } = await moveWindowToBounds({
+      const { windowId, windowIds, windowsMoved, verifiedBounds } = await moveAllWindowsToBounds({
         left: vd.x,
         top: vd.y,
         width: vd.width,
         height: vd.height,
       });
+      scheduleHostPlistRestore(600);
 
       ctx.__stealth.windowVisible = false;
       ctx.__stealth.mode = 'virtual-display';
@@ -978,15 +855,29 @@ export async function launch(userDataDir, opts = {}) {
       return {
         visible: false,
         windowId,
+        windowIds,
+        windowsMoved,
         bounds: verifiedBounds,
       };
     };
 
     ctx.__stealth = {
-      binary: cft.binary,
-      revision: cft.revision,
+      engine: kernel.engine,
+      product: kernel.product,
+      binary: kernel.binary,
       version: v.full,
-      mode: effectiveHeadless ? 'headless' : (vdisplayHandle ? 'virtual-display' : 'visible'),
+      major: v.major,
+      bundleVersion: kernel.bundleVersion,
+      bundleId: kernel.bundleId,
+      teamIdentifier: kernel.teamIdentifier,
+      kernelDir: KERNEL_DIR,
+      pid: browserPid,
+      generation: browserGeneration,
+      crashpadDir: effectiveCrashpadDir,
+      downloadDir: downloadDir || null,
+      themeColor: themeColor ?? null,
+      forcedPolicy: policyCheck,
+      mode: vdisplayHandle ? 'virtual-display' : 'visible',
       windowVisible: false,
       vdisplay: vdisplayHandle
         ? {
@@ -995,7 +886,10 @@ export async function launch(userDataDir, opts = {}) {
             y: vdisplayHandle.y,
             width: vdisplayHandle.width,
             height: vdisplayHandle.height,
+            pixelWidth: vdisplayHandle.pixelWidth,
+            pixelHeight: vdisplayHandle.pixelHeight,
             scale: vdisplayHandle.scale,
+            refreshRate: vdisplayHandle.refreshRate,
             serial: vdisplayHandle.serial,
             pid: vdisplayHandle.pid,
           }
@@ -1009,6 +903,7 @@ export async function launch(userDataDir, opts = {}) {
     return ctx;
   } catch (err) {
     await ctx.close().catch(() => {});
+    clearAndRestoreHostPlist();
     if (vdisplayHandle) await vdisplayHandle.stop().catch(() => {});
     throw err;
   }

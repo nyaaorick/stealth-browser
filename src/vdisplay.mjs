@@ -15,7 +15,7 @@ export function startVirtualDisplay(opts = {}) {
     throw new Error(
       process.platform === 'darwin'
         ? `Bundled virtual display helper is missing or not executable at "${VDISPLAY_BIN}".`
-        : `Virtual display mode is only available on macOS (current: ${process.platform}). Use headless or visible mode.`,
+        : `Virtual display mode is only available on macOS (current: ${process.platform}). Use visible mode (--visible).`,
     );
   }
 
@@ -98,7 +98,10 @@ export function startVirtualDisplay(opts = {}) {
           y: info.y,
           width: info.width,
           height: info.height,
+          pixelWidth: info.pixelWidth ?? (info.width * (info.scale || scale)),
+          pixelHeight: info.pixelHeight ?? (info.height * (info.scale || scale)),
           scale: info.scale,
+          refreshRate: info.refreshRate ?? refresh,
           serial: info.serial ?? serial ?? 1,
           pid: child.pid,
           stop,

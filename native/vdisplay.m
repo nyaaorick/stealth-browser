@@ -46,6 +46,10 @@
 @property(nonatomic) unsigned int productID;
 @property(nonatomic) unsigned int vendorID;
 @property(nonatomic) unsigned int serialNum;
+@property(nonatomic) CGPoint redPrimary;
+@property(nonatomic) CGPoint greenPrimary;
+@property(nonatomic) CGPoint bluePrimary;
+@property(nonatomic) CGPoint whitePoint;
 @property(copy, nonatomic) void (^terminationHandler)(id, id);
 @end
 
@@ -161,6 +165,13 @@ int main(int argc, const char *argv[]) {
         desc.productID = 0x1234;
         desc.vendorID = 0x3456;
         desc.serialNum = serialNum;
+        // Display P3 (D65) chromaticity coordinates so WindowServer exposes wide-gamut P3.
+        if ([desc respondsToSelector:@selector(setRedPrimary:)]) {
+            desc.redPrimary = CGPointMake(0.680, 0.320);
+            desc.greenPrimary = CGPointMake(0.265, 0.690);
+            desc.bluePrimary = CGPointMake(0.150, 0.060);
+            desc.whitePoint = CGPointMake(0.3127, 0.3290);
+        }
         desc.terminationHandler = ^(id disp, id err) {
             (void)disp;
             (void)err;
@@ -221,14 +232,48 @@ int main(int argc, const char *argv[]) {
             usleep(25000);
         }
 
+        double actualWidth = (double)logicalWidth;
+        double actualHeight = (double)logicalHeight;
+        unsigned int actualPixelWidth = logicalWidth * scale;
+        unsigned int actualPixelHeight = logicalHeight * scale;
+        unsigned int actualScale = scale;
+        double actualRefresh = (double)refreshRate;
+
+        CGDisplayModeRef activeMode = CGDisplayCopyDisplayMode(display.displayID);
+        if (activeMode) {
+            size_t lw = CGDisplayModeGetWidth(activeMode);
+            size_t lh = CGDisplayModeGetHeight(activeMode);
+            size_t pw = CGDisplayModeGetPixelWidth(activeMode);
+            size_t ph = CGDisplayModeGetPixelHeight(activeMode);
+            double rr = CGDisplayModeGetRefreshRate(activeMode);
+            if (lw > 0 && lh > 0) {
+                actualWidth = (double)lw;
+                actualHeight = (double)lh;
+            }
+            if (pw > 0 && ph > 0) {
+                actualPixelWidth = (unsigned int)pw;
+                actualPixelHeight = (unsigned int)ph;
+                if (lw > 0 && pw >= lw) {
+                    actualScale = (unsigned int)(pw / lw);
+                }
+            }
+            if (rr > 0.0) {
+                actualRefresh = rr;
+            }
+            CGDisplayModeRelease(activeMode);
+        }
+
         printf(
-            "{\"ok\":true,\"displayId\":%u,\"x\":%.0f,\"y\":%.0f,\"width\":%.0f,\"height\":%.0f,\"scale\":%u,\"serial\":%u}\n",
+            "{\"ok\":true,\"displayId\":%u,\"x\":%.0f,\"y\":%.0f,\"width\":%.0f,\"height\":%.0f,\"pixelWidth\":%u,\"pixelHeight\":%u,\"scale\":%u,\"refreshRate\":%.2f,\"serial\":%u}\n",
             (unsigned int)display.displayID,
             bounds.origin.x,
             bounds.origin.y,
-            bounds.size.width > 0 ? bounds.size.width : (double)logicalWidth,
-            bounds.size.height > 0 ? bounds.size.height : (double)logicalHeight,
-            scale,
+            bounds.size.width > 0 ? bounds.size.width : actualWidth,
+            bounds.size.height > 0 ? bounds.size.height : actualHeight,
+            actualPixelWidth,
+            actualPixelHeight,
+            actualScale,
+            actualRefresh,
             serialNum
         );
         fflush(stdout);
