@@ -32,6 +32,30 @@ export const SOCKET_ROOT = process.env.SB_SOCKET_DIR?.trim()
       : null);
 
 export const RUNTIME_DIR = STATE_ROOT;
+
+/**
+ * Canonicalize a path: realpath of the deepest existing ancestor plus the not-yet-existing tail.
+ * Mirrored byte-for-byte by `AppPaths.canonicalStatePath` in macos/App/AppPaths.swift.
+ */
+export function canonicalPath(targetPath) {
+  const resolved = path.resolve(targetPath);
+  const suffix = [];
+  let cur = resolved;
+  while (cur !== path.dirname(cur)) {
+    try {
+      const real = fs.realpathSync(cur);
+      return suffix.length ? path.join(real, ...suffix.reverse()) : real;
+    } catch {
+      suffix.push(path.basename(cur));
+      cur = path.dirname(cur);
+    }
+  }
+  return resolved;
+}
+
+// Canonical state-root identity: namespaces sockets per SB_HOME.
+export const STATE_ROOT_KEY = canonicalPath(STATE_ROOT);
+const STATE_ROOT_HASH = crypto.createHash('sha256').update(STATE_ROOT_KEY).digest('hex').slice(0, 8);
 export const DEFAULT_PACKAGED_KERNEL_DIR = path.join(
   os.homedir(),
   'Library',
@@ -67,8 +91,9 @@ export const ACTIVE_PROFILE_FILE = process.env.SB_ACTIVE_PROFILE_FILE?.trim()
   : path.join(STATE_ROOT, 'active-profile');
 export const SCREENSHOTS_DIR = path.join(STATE_ROOT, 'screenshots');
 export const DOWNLOADS_DIR = path.join(STATE_ROOT, 'downloads');
-export const VAULT_FILE = path.join(STATE_ROOT, 'vault.json');
-export const PASSKEYS_FILE = path.join(STATE_ROOT, 'passkeys.json');
+// Migration-only legacy global credential stores (moved into profiles/default/ on first use).
+export const LEGACY_VAULT_FILE = path.join(STATE_ROOT, 'vault.json');
+export const LEGACY_PASSKEYS_FILE = path.join(STATE_ROOT, 'passkeys.json');
 export const LEGACY_PROFILE_DIR = path.join(PKG_ROOT, 'runtime', 'profile');
 
 export const DAEMON_SOCK = process.env.SB_SOCKET?.trim()
@@ -78,6 +103,34 @@ export const DAEMON_PID = process.env.SB_PID_FILE?.trim()
   ? path.resolve(process.env.SB_PID_FILE)
   : path.join(STATE_ROOT, 'daemon.pid');
 export const DAEMON_LOG = path.join(STATE_ROOT, 'daemon.log');
+
+/**
+ * Derive a deterministic non-zero 32-bit uint (2..0xffffffff) keyed solely by poolKey
+ * (e.g. "1440x900@2"). Fixed per-resolution serials prevent macOS colorsyncd / WindowServer
+ * from generating unbounded /Library/ColorSync/Profiles/Displays/*.icc files across temporary
+ * SB_HOME test roots. `_stateRoot` is kept optional for call-site compatibility.
+ */
+export function displaySerialForPool(poolKey, _stateRoot = STATE_ROOT) {
+  if (typeof poolKey !== 'string' || !poolKey.trim() || poolKey.includes('\0')) {
+    throw new Error('poolKey must be a non-empty string without NUL bytes.');
+  }
+  const digest = crypto.createHash('sha256')
+    .update(`stealth-browser\0display\0${poolKey.trim()}`)
+    .digest();
+  return (digest.readUInt32BE(0) % 0xfffffffe) + 2;
+}
+
+// On-demand resource coordinator (shared virtual display pool + cross-profile memory governor).
+export const COORDINATOR_SOCK = (() => {
+  if (process.env.SB_COORDINATOR_SOCK?.trim()) return path.resolve(process.env.SB_COORDINATOR_SOCK);
+  if (SOCKET_ROOT) return path.join(SOCKET_ROOT, `coordinator-${STATE_ROOT_HASH}.sock`);
+  const local = path.join(STATE_ROOT, 'coordinator.sock');
+  if (Buffer.byteLength(local, 'utf8') <= 103) return local;
+  const uid = typeof process.getuid === 'function' ? process.getuid() : 'user';
+  return path.join('/tmp', `sb-${uid}`, `coordinator-${STATE_ROOT_HASH}.sock`);
+})();
+export const COORDINATOR_PID = path.join(STATE_ROOT, 'coordinator.pid');
+export const COORDINATOR_LOG = path.join(STATE_ROOT, 'coordinator.log');
 
 /**
  * Create a private (0700) directory and verify POSIX ownership before trusting it.
@@ -102,14 +155,15 @@ export function ensureSecureDir(dirPath) {
 
 /**
  * Compute a deterministic Unix domain socket path for a profile.
- * In packaged mode (or when SB_SOCKET_DIR is set), uses SOCKET_ROOT with a short hash
- * guaranteed to stay well under macOS's 104-byte sun_path limit.
+ * In packaged mode (or when SB_SOCKET_DIR is set), uses SOCKET_ROOT with a short hash of
+ * (canonical STATE_ROOT, name) so distinct SB_HOME roots never collide, while staying well under
+ * macOS's 104-byte sun_path limit. Mirrored by `AppPaths.socketPath(for:)` in Swift.
  */
 export function socketPathForProfile(name) {
   if (!SOCKET_ROOT) {
     return path.join(PROFILES_DIR, name, 'daemon.sock');
   }
-  const hash = crypto.createHash('sha256').update(name).digest('hex').slice(0, 8);
+  const hash = crypto.createHash('sha256').update(`${STATE_ROOT_KEY}\0${name}`).digest('hex').slice(0, 8);
   const slug = name.toLowerCase().replace(/[^a-z0-9._-]/g, '-').slice(0, 24) || 'p';
   const candidate = path.join(SOCKET_ROOT, `${slug}-${hash}.sock`);
   if (Buffer.byteLength(candidate, 'utf8') <= 103) {

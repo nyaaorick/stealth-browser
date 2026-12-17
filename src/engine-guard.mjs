@@ -2,7 +2,7 @@
 // Provides policy preflight, libproc process inspection, flock profile leases,
 // detached kqueue lifecycle watchdog, and Time Machine exclusion helpers.
 
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import path from 'node:path';
 import {
   ASSET_ROOT,
@@ -303,7 +303,6 @@ export function startEngineWatchdog({
   browserExe,
   browserStartSec,
   browserPgid,
-  vdisplayPid,
   journalPath,
 } = {}) {
   if (process.platform !== 'darwin' || !hasEngineGuardBinary()) {
@@ -343,10 +342,6 @@ export function startEngineWatchdog({
   ];
   if (effectivePgid && effectivePgid > 1) {
     args.push('--browser-pgid', String(effectivePgid));
-  }
-  const effectiveVdisplayPid = parsePositivePid(vdisplayPid);
-  if (effectiveVdisplayPid) {
-    args.push('--vdisplay-pid', String(effectiveVdisplayPid));
   }
   if (typeof journalPath === 'string' && journalPath.trim() && !journalPath.includes('\0')) {
     args.push('--journal', path.resolve(journalPath.trim()));
@@ -489,4 +484,73 @@ export function excludeFromTimeMachine(targetPath) {
   } catch {
     return false;
   }
+}
+
+/** Sum RSS (bytes) of `rootPid` and all of its descendants from a `ps -axo pid=,ppid=,rss=` table. */
+export function sumTreeRss(psText, rootPid) {
+  const children = new Map();
+  const rssKb = new Map();
+  for (const line of String(psText).split('\n')) {
+    const m = line.match(/^\s*(\d+)\s+(\d+)\s+(\d+)/);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    const ppid = Number(m[2]);
+    rssKb.set(pid, Number(m[3]));
+    if (!children.has(ppid)) children.set(ppid, []);
+    children.get(ppid).push(pid);
+  }
+  if (!rssKb.has(rootPid)) return { rssBytes: 0, processes: 0 };
+  let total = 0;
+  let count = 0;
+  const seen = new Set();
+  const stack = [rootPid];
+  while (stack.length) {
+    const pid = stack.pop();
+    if (seen.has(pid)) continue;
+    seen.add(pid);
+    total += rssKb.get(pid) || 0;
+    count += 1;
+    for (const child of children.get(pid) || []) stack.push(child);
+  }
+  return { rssBytes: total * 1024, processes: count };
+}
+
+/**
+ * Measure memory of several process trees in one snapshot:
+ *   Map<rootPid, { processes, rssBytes, footprintBytes, memBytes }>
+ * `memBytes` is the governed number: the kernel's physical footprint (Activity Monitor "Memory")
+ * when the native helper is available, else summed RSS (which over-counts shared Chrome pages).
+ */
+export function measureProcessTrees(rootPids) {
+  const roots = [...new Set((rootPids || []).filter((p) => Number.isInteger(p) && p > 0))];
+  const out = new Map();
+  if (roots.length === 0) return Promise.resolve(out);
+  const viaPs = () => new Promise((resolve) => {
+    execFile('/bin/ps', ['-axo', 'pid=,ppid=,rss='], { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => {
+      for (const pid of roots) {
+        const tree = err ? { rssBytes: 0, processes: 0 } : sumTreeRss(stdout, pid);
+        out.set(pid, { ...tree, footprintBytes: null, memBytes: tree.rssBytes });
+      }
+      resolve(out);
+    });
+  });
+  if (process.platform !== 'darwin' || !hasEngineGuardBinary()) return viaPs();
+  return new Promise((resolve) => {
+    execFile(ENGINE_GUARD_BIN, ['--tree-mem', ...roots.map(String)], { encoding: 'utf8', timeout: 4000 }, (err, stdout) => {
+      try {
+        if (err) throw err;
+        for (const tree of JSON.parse(stdout).trees) {
+          out.set(tree.pid, {
+            processes: tree.processes,
+            rssBytes: tree.rssBytes,
+            footprintBytes: tree.footprintBytes,
+            memBytes: tree.footprintBytes,
+          });
+        }
+        resolve(out);
+      } catch {
+        resolve(viaPs());
+      }
+    });
+  });
 }

@@ -5,10 +5,11 @@
 //   * Strictly resolves the locked genuine Google Chrome binary inside ./browser/kernel/
 //     (packaged: Contents/Helpers/browser/kernel/) without scanning host Chrome or accepting
 //     browser-selection env vars.
-//   * On macOS, defaults to headed mode on an offscreen CGVirtualDisplay (vdisplay),
-//     delivering genuine headed Chrome behavior (Metal GPU, Display P3, Retina DPR=2, real window
-//     chrome, Touch ID / Apple Passkeys / Chrome Sync) without stealing user focus or appearing on
-//     the main display.
+//   * On macOS, defaults to headed mode on an offscreen CGVirtualDisplay leased from the shared
+//     display pool (src/coordinator.mjs), delivering genuine headed Chrome behavior (Metal GPU,
+//     Display P3, Retina DPR=2, real window chrome, Touch ID / Apple Passkeys / Chrome Sync)
+//     without stealing user focus or appearing on the main display. Any number of profiles share
+//     one display; only the coordinator may destroy it.
 //   * Exposes CDP gap-fills on top of patchright-core (Playwright-compatible API with the
 //     Runtime.enable leak patched out, so CDP-console detectors stay green):
 //       - createBackgroundTab(ctx, url)  -> Target.createTarget({ url, background: true })
@@ -44,7 +45,8 @@ import {
   startEngineWatchdog,
   excludeFromTimeMachine,
 } from './src/engine-guard.mjs';
-import { startVirtualDisplay, activatePid } from './src/vdisplay.mjs';
+import { activatePid } from './src/vdisplay.mjs';
+import { acquireDisplayLease } from './src/coordinator-client.mjs';
 
 const COMMA_MERGED_SWITCHES = new Set([
   '--disable-blink-features',
@@ -450,8 +452,9 @@ export async function hideBrowserWindow(ctx) {
  * @param {boolean} [opts.visible=false]       Show headed window on main desktop (skips virtual display).
  * @param {boolean} [opts.virtualDisplay]      Defaults to true on macOS when !visible.
  * @param {string|{width:number,height:number}|null|false} [opts.windowSize]
- * @param {string} [opts.vdisplayName]         Optional virtual display label (macOS).
- * @param {number} [opts.vdisplaySerial]       Optional 32-bit uint virtual display serial (macOS).
+ * @param {string} [opts.profileName]          Profile label reported to the resource coordinator.
+ * @param {string} [opts.daemonSocket]         Owning daemon RPC socket (enables memory governance).
+ * @param {Function} [opts.onDisplayLost]      Called if the shared display vanishes (default: close browser).
  * @param {string[]} [opts.args=[]]
  * @param {object} [opts.contextOptions={}]
  */
@@ -468,8 +471,9 @@ export async function launch(userDataDir, opts = {}) {
     visible = false,
     virtualDisplay,
     windowSize,
-    vdisplayName,
-    vdisplaySerial,
+    profileName = null,
+    daemonSocket = null,
+    onDisplayLost = null,
     downloadDir = null,
     crashpadDir = null,
     themeColor = undefined,
@@ -483,15 +487,8 @@ export async function launch(userDataDir, opts = {}) {
   if (crashpadDir !== undefined && crashpadDir !== null && (typeof crashpadDir !== 'string' || crashpadDir.includes('\0'))) {
     throw new TypeError('opts.crashpadDir must be a valid path string');
   }
-  if (vdisplayName !== undefined && vdisplayName !== null && typeof vdisplayName !== 'string') {
-    throw new TypeError('opts.vdisplayName must be a string');
-  }
-  if (
-    vdisplaySerial !== undefined
-    && vdisplaySerial !== null
-    && (!Number.isInteger(vdisplaySerial) || vdisplaySerial <= 0 || vdisplaySerial > 0xffffffff)
-  ) {
-    throw new RangeError('opts.vdisplaySerial must be a positive 32-bit unsigned integer');
+  if (onDisplayLost !== null && typeof onDisplayLost !== 'function') {
+    throw new TypeError('opts.onDisplayLost must be a function');
   }
   if (!Array.isArray(args) || !args.every((a) => typeof a === 'string')) {
     throw new TypeError('opts.args must be a string[]');
@@ -566,16 +563,27 @@ export async function launch(userDataDir, opts = {}) {
       : windowSize,
   );
 
+  // Lease a shared offscreen display. The lease is bound to this process: releasing it (or dying)
+  // never affects other profiles on the same display.
   let vdisplayHandle = null;
+  let handleDisplayLost = () => {};
+  let handleDisplayGeometry = () => {};
   if (useVirtualDisplay) {
-    vdisplayHandle = await startVirtualDisplay({
+    vdisplayHandle = await acquireDisplayLease({
       width: parsedWindow?.width || DEFAULT_WINDOW_WIDTH,
       height: parsedWindow?.height || DEFAULT_WINDOW_HEIGHT,
       scale: 2,
-      ...(vdisplayName ? { name: vdisplayName } : {}),
-      ...(vdisplaySerial ? { serial: vdisplaySerial } : {}),
+      profile: typeof profileName === 'string' ? profileName : null,
+      daemonSocket: typeof daemonSocket === 'string' ? daemonSocket : null,
+      onLost: (reason) => handleDisplayLost(reason),
+      onGeometry: (lease) => handleDisplayGeometry(lease),
     });
   }
+  const releaseDisplay = async () => {
+    const handle = vdisplayHandle;
+    vdisplayHandle = null;
+    if (handle) await handle.release().catch(() => {});
+  };
 
   const disabledFeatures = [
     ...MINIMAL_DISABLED_FEATURES,
@@ -634,7 +642,7 @@ export async function launch(userDataDir, opts = {}) {
   } catch (err) {
     finalizeHostPlistTransaction();
     if (kernelBundle) unregisterFromLaunchServices(kernelBundle);
-    if (vdisplayHandle) await vdisplayHandle.stop().catch(() => {});
+    await releaseDisplay();
     throw err;
   }
 
@@ -642,6 +650,9 @@ export async function launch(userDataDir, opts = {}) {
   const browserPid = trimmedUserDataDir ? readChromeBrowserPid(trimmedUserDataDir) : null;
   const browserProcInfo = browserPid ? inspectProcess(browserPid) : null;
   const browserGeneration = nextLaunchGeneration();
+  if (browserPid) vdisplayHandle?.attach(browserPid);
+  // The watchdog only ever cleans up this profile's own Chrome process tree; the shared virtual
+  // display belongs to the coordinator and must survive a crashed daemon.
   const watchdog = browserPid
     ? await startEngineWatchdog({
         daemonPid: process.pid,
@@ -649,7 +660,6 @@ export async function launch(userDataDir, opts = {}) {
         browserExe: kernel.binary,
         browserStartSec: browserProcInfo?.startSec ?? undefined,
         browserPgid: browserProcInfo?.pgid ?? undefined,
-        vdisplayPid: vdisplayHandle?.pid ?? undefined,
         journalPath: HOST_PLIST_JOURNAL_PATH,
       }).catch(() => null)
     : null;
@@ -695,14 +705,22 @@ export async function launch(userDataDir, opts = {}) {
       await watchdog?.stop().catch(() => {});
       clearAndRestoreHostPlist();
       if (kernelBundle) unregisterFromLaunchServices(kernelBundle);
-      if (vdisplayHandle) {
-        await vdisplayHandle.stop().catch(() => {});
-        vdisplayHandle = null;
-      }
+      await releaseDisplay();
     };
 
     ctx.close = async () => {
       await closeGracefully();
+    };
+
+    handleDisplayLost = (reason) => {
+      if (closing) return;
+      if (onDisplayLost) {
+        try {
+          onDisplayLost(reason);
+          return;
+        } catch { /* fall through to a plain close */ }
+      }
+      closeGracefully().catch(() => {});
     };
 
     ctx.once('close', () => {
@@ -712,10 +730,7 @@ export async function launch(userDataDir, opts = {}) {
       watchdog?.stop().catch(() => {});
       clearAndRestoreHostPlist();
       if (kernelBundle) unregisterFromLaunchServices(kernelBundle);
-      if (vdisplayHandle) {
-        vdisplayHandle.stop().catch(() => {});
-        vdisplayHandle = null;
-      }
+      releaseDisplay().catch(() => {});
     });
 
     const getWindowTargets = async (preferredPage = null) => {
@@ -772,21 +787,38 @@ export async function launch(userDataDir, opts = {}) {
       return verifiedBounds;
     };
 
-    const moveAllWindowsToBounds = async (targetBounds, preferredPage = null) => {
+    // Window ids are resolved through this browser's own CDP connection, so moving them can never
+    // touch another profile sharing the display. Every window must be confirmed (bounds re-read
+    // from Chrome) before the caller flips takeover / visibility state. `withinRect` additionally
+    // requires the window origin to sit inside that rectangle (macOS may nudge it below a menu bar).
+    const originInside = (actual, rect) => Boolean(actual)
+      && actual.left >= rect.x - 2 && actual.left < rect.x + rect.width
+      && actual.top >= rect.y - 2 && actual.top < rect.y + rect.height;
+
+    const moveAllWindowsToBounds = async (targetBounds, preferredPage = null, { withinRect = null } = {}) => {
       const windows = await getWindowTargets(preferredPage);
       let primaryResult = null;
       const movedWindowIds = [];
+      const failedWindowIds = [];
       for (const [windowId, page] of windows.entries()) {
-        const verifiedBounds = await moveSingleWindowToBounds(windowId, targetBounds).catch(() => null);
+        let verifiedBounds = await moveSingleWindowToBounds(windowId, targetBounds).catch(() => null);
+        if (verifiedBounds && withinRect && !originInside(verifiedBounds, withinRect)) {
+          verifiedBounds = await moveSingleWindowToBounds(windowId, targetBounds).catch(() => null);
+          if (verifiedBounds && !originInside(verifiedBounds, withinRect)) verifiedBounds = null;
+        }
         if (verifiedBounds) {
           movedWindowIds.push(windowId);
           if (!primaryResult) {
             primaryResult = { windowId, verifiedBounds, page };
           }
+        } else {
+          failedWindowIds.push(windowId);
         }
       }
-      if (!primaryResult) {
-        throw new Error('Failed to move Chrome browser window bounds.');
+      if (!primaryResult || failedWindowIds.length > 0) {
+        throw new Error(
+          `Failed to move ${failedWindowIds.length || 'all'} of ${windows.size} Chrome window(s) to the requested bounds.`,
+        );
       }
       return {
         ...primaryResult,
@@ -841,12 +873,14 @@ export async function launch(userDataDir, opts = {}) {
         );
       }
 
+      // Park this profile's windows at the leased display origin using its own window size (the
+      // shared display may be larger than this profile's window).
       const { windowId, windowIds, windowsMoved, verifiedBounds } = await moveAllWindowsToBounds({
         left: vd.x,
         top: vd.y,
-        width: vd.width,
-        height: vd.height,
-      });
+        width: Math.min(parsedWindow?.width || vd.width, vd.width),
+        height: Math.min(parsedWindow?.height || vd.height, vd.height),
+      }, null, { withinRect: vd });
       scheduleHostPlistRestore(600);
 
       ctx.__stealth.windowVisible = false;
@@ -859,6 +893,15 @@ export async function launch(userDataDir, opts = {}) {
         windowsMoved,
         bounds: verifiedBounds,
       };
+    };
+
+    // The shared display moved (macOS rearranged displays): refresh the recorded origin and, while
+    // the window is parked offscreen, re-park it so it stays on its own display.
+    handleDisplayGeometry = (lease) => {
+      const vd = ctx.__stealth?.vdisplay;
+      if (!vd || closing) return;
+      Object.assign(vd, { x: lease.x, y: lease.y, width: lease.width, height: lease.height });
+      if (!ctx.__stealth.windowVisible) hideWindow().catch(() => {});
     };
 
     ctx.__stealth = {
@@ -892,6 +935,12 @@ export async function launch(userDataDir, opts = {}) {
             refreshRate: vdisplayHandle.refreshRate,
             serial: vdisplayHandle.serial,
             pid: vdisplayHandle.pid,
+            shared: true,
+            poolKey: vdisplayHandle.poolKey,
+            leaseId: vdisplayHandle.leaseId,
+            hiDPI: vdisplayHandle.hiDPI ?? null,
+            wideGamut: vdisplayHandle.wideGamut ?? null,
+            colorSpace: vdisplayHandle.colorSpace ?? null,
           }
         : null,
       createBackgroundTab: bridge.createBackgroundTab,
@@ -904,7 +953,7 @@ export async function launch(userDataDir, opts = {}) {
   } catch (err) {
     await ctx.close().catch(() => {});
     clearAndRestoreHostPlist();
-    if (vdisplayHandle) await vdisplayHandle.stop().catch(() => {});
+    await releaseDisplay();
     throw err;
   }
 }

@@ -19,6 +19,7 @@ import {
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const MAX_PREF_DEPTH = 8;
 const THEME_COLOR_HEX_RE = /^#?([0-9a-fA-F]{6})$/;
+export const WEBRTC_IP_HANDLING_POLICY = 'disable_non_proxied_udp';
 const JOURNAL_LOCK_WAIT_MS = 2000;
 const JOURNAL_LOCK_STALE_MS = 10000;
 const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
@@ -371,6 +372,11 @@ export function buildManagedPreferences(
     const validated = validatePrefsObject(userPrefs);
     deepMergeInto(base, validated);
   }
+  // Enforced after the user-preference merge: WebRTC must never leak the real IP around a proxy/VPN.
+  base.webrtc = {
+    ...(isPlainObject(base.webrtc) ? base.webrtc : {}),
+    ip_handling_policy: WEBRTC_IP_HANDLING_POLICY,
+  };
   return base;
 }
 

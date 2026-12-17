@@ -3,9 +3,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { STATE_ROOT, ensureSecureDir } from './runtime.mjs';
-
-export const VAULT_FILE = path.join(STATE_ROOT, 'vault.json');
+import { ensureSecureDir } from './runtime.mjs';
 
 const VAULT_VERSION = 1;
 const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
@@ -36,10 +34,11 @@ function isPlainObject(val) {
   return proto === Object.prototype || proto === null;
 }
 
-function resolveVaultPath(vaultPath = VAULT_FILE) {
-  const target = vaultPath ?? VAULT_FILE;
+// Credential stores are strictly per profile: callers must pass `resolveProfilePaths(name).vaultPath`.
+function resolveVaultPath(vaultPath) {
+  const target = vaultPath;
   if (typeof target !== 'string' || !target.trim()) {
-    throw new Error('Invalid vault path: expected a non-empty string.');
+    throw new Error('Missing vault path: pass the profile-scoped vaultPath from resolveProfilePaths(name).');
   }
   if (target.includes('\0')) {
     throw new Error('Invalid vault path: NUL bytes are not allowed.');
@@ -635,7 +634,7 @@ export function parsePasswordsCsv(csvText) {
 /**
  * Load vault JSON from disk, backing up corrupt files to .corrupt.<ts>.bak and throwing on invalid JSON.
  */
-export function loadVault(vaultPath = VAULT_FILE) {
+export function loadVault(vaultPath) {
   const resolved = resolveVaultPath(vaultPath);
   const st = assertNotSymlinkFile(resolved, 'vault file');
   if (!st) {
@@ -770,7 +769,7 @@ function buildUpsertedEntry(vault, input, nowIso) {
  */
 export function addVaultEntry(
   { domain, url, title, username, password, totpSecret, notes } = {},
-  { vaultPath = VAULT_FILE } = {},
+  { vaultPath } = {},
 ) {
   const resolvedVaultPath = resolveVaultPath(vaultPath);
   const vault = loadVault(resolvedVaultPath);
@@ -788,7 +787,7 @@ export function addVaultEntry(
 /**
  * Import credentials from a password manager CSV export into the vault atomically.
  */
-export function importVaultCsv(csvPath, { vaultPath = VAULT_FILE } = {}) {
+export function importVaultCsv(csvPath, { vaultPath } = {}) {
   if (typeof csvPath !== 'string' || !csvPath.trim() || csvPath.includes('\0')) {
     throw new Error('Invalid CSV file path.');
   }
@@ -845,7 +844,7 @@ function domainsOverlap(entryDomain, filterDomain) {
 /**
  * List redacted vault entries, optionally filtered by normalized domain or subdomain/parent.
  */
-export function listVaultEntries({ domain, vaultPath = VAULT_FILE } = {}) {
+export function listVaultEntries({ domain, vaultPath } = {}) {
   const vault = loadVault(vaultPath);
   if (domain === undefined || domain === null || (typeof domain === 'string' && !domain.trim())) {
     return vault.entries.map(redactVaultEntry);
@@ -903,7 +902,7 @@ function classifyDomainMatchTier(entryDomain, host) {
  * Resolve the best vault entry for a URL or domain using strict dot-boundary matching.
  * Returns { entry (unredacted for internal autofill), matchesCount, alternatives (redacted) }.
  */
-export function getVaultEntryForLogin(urlOrDomain, { username, vaultPath = VAULT_FILE } = {}) {
+export function getVaultEntryForLogin(urlOrDomain, { username, vaultPath } = {}) {
   const host = resolveTargetHost(urlOrDomain);
   if (!host) {
     return { entry: null, matchesCount: 0, alternatives: [] };
@@ -973,7 +972,7 @@ export function getVaultEntryForLogin(urlOrDomain, { username, vaultPath = VAULT
 /**
  * Remove vault entry/entries matching an exact id or normalized domain (and optional username).
  */
-export function removeVaultEntry(selector, { username, vaultPath = VAULT_FILE } = {}) {
+export function removeVaultEntry(selector, { username, vaultPath } = {}) {
   if (typeof selector !== 'string' || !selector.trim()) {
     throw new Error('Removal selector must be a non-empty entry id or domain.');
   }

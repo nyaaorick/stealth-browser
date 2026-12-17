@@ -255,12 +255,33 @@ enum AppPaths {
     }
 
     static func canonicalPath(_ url: URL) -> String {
-        let resolved = url.resolvingSymlinksInPath().standardizedFileURL.path
-        if let rp = realpath(resolved, nil) {
-            defer { free(rp) }
-            return String(cString: rp)
+        guard let resolved = realpath(url.path, nil) else { return url.standardizedFileURL.path }
+        defer { free(resolved) }
+        return String(cString: resolved)
+    }
+
+    // Resolve the longest existing prefix, preserving Darwin's /private paths.
+    private static func canonicalPath(_ path: String) -> String {
+        var parts: [String] = []
+        for part in path.split(separator: "/") {
+            if part == ".." {
+                _ = parts.popLast()
+            } else if part != "." {
+                parts.append(String(part))
+            }
         }
-        return resolved
+        var missing: [String] = []
+        while true {
+            let current = "/" + parts.joined(separator: "/")
+            if let resolved = realpath(current, nil) {
+                defer { free(resolved) }
+                let prefix = String(cString: resolved)
+                guard !missing.isEmpty else { return prefix }
+                return (prefix == "/" ? "/" : prefix + "/") + missing.reversed().joined(separator: "/")
+            }
+            guard let last = parts.popLast() else { return "/" + missing.reversed().joined(separator: "/") }
+            missing.append(last)
+        }
     }
 
     static func pathsEqual(_ lhs: URL?, _ rhs: URL?) -> Bool {
@@ -280,8 +301,8 @@ enum AppPaths {
     }
 
     static var stateRoot: URL {
-        if let env = ProcessInfo.processInfo.environment["SB_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !env.isEmpty {
+        if let env = ProcessInfo.processInfo.environment["SB_HOME"],
+           !env.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return URL(fileURLWithPath: env, isDirectory: true)
         }
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -290,9 +311,9 @@ enum AppPaths {
     }
 
     static var socketRoot: URL {
-        if let env = ProcessInfo.processInfo.environment["SB_SOCKET_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !env.isEmpty {
-            return URL(fileURLWithPath: env, isDirectory: true)
+        if let env = ProcessInfo.processInfo.environment["SB_SOCKET_DIR"],
+           !env.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return URL(fileURLWithPath: env, isDirectory: true).absoluteURL.standardized
         }
         return URL(fileURLWithPath: "/tmp/sb-\(getuid())", isDirectory: true)
     }
@@ -315,7 +336,8 @@ enum AppPaths {
 
     /// Mirrors `socketPathForProfile` in `src/runtime.mjs` byte-for-byte.
     static func socketPath(for profileName: String) -> String {
-        let digest = SHA256.hash(data: Data(profileName.utf8))
+        let key = canonicalPath(stateRoot.absoluteURL.path) + "\0" + profileName
+        let digest = SHA256.hash(data: Data(key.utf8))
         let hex = digest.map { String(format: "%02x", $0) }.joined()
         let hash8 = String(hex.prefix(8))
 
@@ -335,6 +357,13 @@ enum AppPaths {
             return candidate
         }
         return socketRoot.appendingPathComponent("p-\(hash8).sock").path
+    }
+
+    static func cachedGeo(for profileName: String) -> GeoInfo? {
+        let file = profilesDir.appendingPathComponent(profileName).appendingPathComponent("geo-state.json")
+        guard let data = try? Data(contentsOf: file),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return GeoInfo(dict: dict)
     }
 
     static func discoverProfiles() -> (active: String, names: [String]) {
@@ -459,10 +488,65 @@ struct VirtualDisplayInfo: Equatable {
     }
 }
 
+struct GeoInfo: Equatable {
+    struct Location: Equatable {
+        let latitude: Double
+        let longitude: Double
+        let accuracy: Double
+
+        init?(dict: [String: Any]?) {
+            guard let latitude = dict?["latitude"] as? Double,
+                  let longitude = dict?["longitude"] as? Double,
+                  let accuracy = dict?["accuracy"] as? Double else { return nil }
+            self.latitude = latitude
+            self.longitude = longitude
+            self.accuracy = accuracy
+        }
+    }
+
+    let mode: String
+    let status: String?
+    let ip, countryCode, country, region, city, timezoneId: String?
+    let geolocation: Location?
+    let routeKind, provider, resolvedAt, error: String?
+    let restartRequired: Bool
+
+    init?(dict: [String: Any]?) {
+        guard let dict else { return nil }
+        func value(_ key: String) -> String? {
+            guard let text = dict[key] as? String, !text.isEmpty else { return nil }
+            return text
+        }
+        mode = value("mode") ?? "auto"
+        status = value("status")
+        ip = value("ip")
+        countryCode = value("countryCode")
+        country = value("country")
+        region = value("region")
+        city = value("city")
+        timezoneId = value("timezoneId")
+        geolocation = Location(dict: dict["geolocation"] as? [String: Any])
+        routeKind = value("routeKind")
+        provider = value("provider")
+        resolvedAt = value("resolvedAt")
+        error = value("error")
+        restartRequired = dict["restartRequired"] as? Bool ?? false
+    }
+
+    var summaryText: String? {
+        guard mode != "off" else { return nil }
+        if mode == "manual" { return timezoneId.map { "Manual · \($0)" } }
+        let place = [city ?? region, countryCode ?? country].compactMap { $0 }.joined(separator: ", ")
+        return place.isEmpty ? timezoneId : [place, timezoneId].compactMap { $0 }.joined(separator: " · ")
+    }
+}
+
 struct ProfileLiveState: Identifiable, Equatable {
     var id: String { name }
     let name: String
     var isActiveDefault: Bool
+    var geo: GeoInfo?
+    var geoIsCached = false
     var running: Bool = false
     var browserRunning: Bool = false
     var windowVisible: Bool = false

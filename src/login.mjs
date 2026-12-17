@@ -147,15 +147,12 @@ function collectSecrets(normOpts, vaultEntry, extra = []) {
 async function resolveCredentials(url, domain, normOpts) {
   let vaultEntry = null;
   if (normOpts.useVault && (url || domain)) {
-    try {
-      const lookup = await getVaultEntryForLogin(url || domain, {
-        username: normOpts.user || undefined,
-        vaultPath: normOpts.vaultPath,
-      });
-      vaultEntry = lookup?.entry || null;
-    } catch {
-      vaultEntry = null;
-    }
+    // Vault read errors (missing profile path, corrupt store) propagate: never guess credentials.
+    const lookup = await getVaultEntryForLogin(url || domain, {
+      username: normOpts.user || undefined,
+      vaultPath: normOpts.vaultPath,
+    });
+    vaultEntry = lookup?.entry || null;
   }
 
   const vaultUser = normalizeStringOpt(vaultEntry?.username, { trim: true });
@@ -1216,6 +1213,7 @@ async function finalizeResult({
   const title = await safePageTitle(page);
   const saveDomain = domain || extractDomainFromUrl(url) || null;
   let saved = false;
+  let saveError = null;
 
   if (
     opts.save
@@ -1233,8 +1231,9 @@ async function finalizeResult({
         totpSecret: effectiveTotpSecret || undefined,
       }, { vaultPath: opts.vaultPath });
       saved = true;
-    } catch {
+    } catch (err) {
       saved = false;
+      saveError = sanitizeText(err?.message || String(err), secretBag);
     }
   }
 
@@ -1249,6 +1248,7 @@ async function finalizeResult({
     steps,
     passkeyUsed,
     saved,
+    ...(saveError ? { saveError } : {}),
     reason: sanitizeText(reason, secretBag),
   };
 }

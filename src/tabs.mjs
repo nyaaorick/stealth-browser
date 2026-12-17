@@ -1447,6 +1447,30 @@ export function createTabManager({
     return enforceBudget({ keepCount, force });
   }
 
+  /**
+   * List live tabs whose state cannot be checkpointed (playing media, unsaved input, pending
+   * uploads, ...). Unlike per-tab suspension this also covers the active and pinned tabs, because
+   * hibernating a profile closes every tab. An empty list means the profile is safe to hibernate.
+   */
+  async function inspectHibernation() {
+    const blockers = [];
+    for (const [index, entry] of entries.entries()) {
+      if (!isLiveActiveEntry(entry)) continue;
+      const res = await inspectPageSuspendability({ ...entry, pinned: false }, {
+        activeTabId: null,
+        isTakeoverActive,
+      });
+      if (res.suspendable) continue;
+      if (res.reason === 'protected-url') {
+        // Blank / internal pages hold no state; an in-progress sign-in flow must not be interrupted.
+        if (AUTH_FLOW_URL_RE.test(safePageUrl(entry.page, entry.url || ''))) blockers.push({ index, reason: 'auth-flow' });
+        continue;
+      }
+      blockers.push({ index, reason: res.reason });
+    }
+    return blockers;
+  }
+
   async function saveSession(sessionPath) {
     const resolvedPath = resolveSessionPath(sessionPath);
     assertNotSymlinkFile(resolvedPath, 'session file');
@@ -1692,6 +1716,7 @@ export function createTabManager({
       });
     },
     captureTabSnapshot,
+    inspectHibernation,
     saveSession,
     restoreSession,
   };

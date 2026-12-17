@@ -6,9 +6,11 @@
 // Subcommands:
 //   --check-policy
 //   --proc-info <pid>
+//   --tree-mem <pid> [<pid> ...]   (physical footprint + RSS of each process tree, one snapshot)
 //   --flock <lockPath> [--timeout-ms <ms>]
 //   --watchdog --daemon-pid <pid> --browser-pid <pid> --browser-exe <path> --browser-start-sec <sec>
-//              [--browser-pgid <pgid>] [--vdisplay-pid <pid>] [--journal <path>]
+//              [--browser-pgid <pgid>] [--journal <path>]
+//   (The watchdog never touches virtual displays: shared displays belong to src/coordinator.mjs.)
 //   --exclude-backup <path>
 
 #import <CoreFoundation/CoreFoundation.h>
@@ -27,6 +29,7 @@
 #import <sys/file.h>
 #import <sys/proc.h>
 #import <sys/proc_info.h>
+#import <sys/resource.h>
 #import <sys/stat.h>
 #import <sys/time.h>
 #import <time.h>
@@ -349,6 +352,71 @@ static int runProcInfo(const char *pidStr) {
     return 0;
 }
 
+#pragma mark - --tree-mem
+
+// Sum memory over each root pid and all of its descendants from a single process snapshot.
+// `footprintBytes` is the kernel's physical footprint (what Activity Monitor shows as "Memory");
+// summed RSS over-counts pages shared between Chrome helper processes several times.
+static int runTreeMem(int rootCount, const char **rootArgs) {
+    int needed = proc_listpids(PROC_ALL_PIDS, 0, NULL, 0);
+    if (needed <= 0) {
+        emitErrorJSON(@"proc_listpids failed", stderr);
+        return 1;
+    }
+    int bufSize = needed + 256 * (int)sizeof(pid_t);
+    pid_t *pids = (pid_t *)malloc((size_t)bufSize);
+    if (!pids) {
+        emitErrorJSON(@"out of memory", stderr);
+        return 1;
+    }
+    int count = proc_listpids(PROC_ALL_PIDS, 0, pids, bufSize) / (int)sizeof(pid_t);
+    NSMutableDictionary<NSNumber *, NSMutableArray<NSNumber *> *> *children = [NSMutableDictionary dictionary];
+    for (int i = 0; i < count; i++) {
+        if (pids[i] <= 0) continue;
+        struct proc_bsdinfo info;
+        if (proc_pidinfo(pids[i], PROC_PIDTBSDINFO, 0, &info, sizeof(info)) != (int)sizeof(info)) continue;
+        NSNumber *parent = @((int)info.pbi_ppid);
+        if (!children[parent]) children[parent] = [NSMutableArray array];
+        [children[parent] addObject:@(pids[i])];
+    }
+    free(pids);
+
+    NSMutableArray *trees = [NSMutableArray array];
+    for (int r = 0; r < rootCount; r++) {
+        pid_t root = 0;
+        if (!parsePositivePid(rootArgs[r], &root)) {
+            emitErrorJSON([NSString stringWithFormat:@"Invalid pid: %s", rootArgs[r]], stderr);
+            return 1;
+        }
+        uint64_t rss = 0;
+        uint64_t footprint = 0;
+        int processes = 0;
+        NSMutableSet<NSNumber *> *seen = [NSMutableSet set];
+        NSMutableArray<NSNumber *> *stack = [NSMutableArray arrayWithObject:@((int)root)];
+        while (stack.count > 0) {
+            NSNumber *cur = stack.lastObject;
+            [stack removeLastObject];
+            if ([seen containsObject:cur]) continue;
+            [seen addObject:cur];
+            struct rusage_info_v2 ri;
+            if (proc_pid_rusage((pid_t)cur.intValue, RUSAGE_INFO_V2, (rusage_info_t *)&ri) == 0) {
+                rss += ri.ri_resident_size;
+                footprint += ri.ri_phys_footprint;
+                processes += 1;
+            }
+            for (NSNumber *child in children[cur]) [stack addObject:child];
+        }
+        [trees addObject:@{
+            @"pid": @((int)root),
+            @"processes": @(processes),
+            @"rssBytes": @(rss),
+            @"footprintBytes": @(footprint),
+        }];
+    }
+    emitJSON(@{ @"ok": @YES, @"trees": trees }, stdout);
+    return 0;
+}
+
 #pragma mark - --flock
 
 static BOOL ensureParentDir0700(NSString *filePath, NSError **outError) {
@@ -497,7 +565,6 @@ static int runFlock(const char *rawLockPath, uint64_t timeoutMs) {
 static void terminateAndWaitVerifiedPids(NSArray<NSNumber *> *pids,
                                          NSString *expectedExe,
                                          NSString *expectedBundlePrefix,
-                                         BOOL requireSuffixVdisplay,
                                          uint64_t graceMs) {
     if (pids.count == 0) return;
 
@@ -511,11 +578,7 @@ static void terminateAndWaitVerifiedPids(NSArray<NSNumber *> *pids,
         if (!getProcessBsdInfo(p, &info, &exe) || info.pbi_status == SZOMB || info.pbi_uid != myUid) {
             continue;
         }
-        if (requireSuffixVdisplay) {
-            if (!exe || !([exe hasSuffix:@"/vdisplay"] || [exe isEqualToString:@"vdisplay"])) {
-                continue;
-            }
-        } else if (!pathBelongsToBundleOrExe(exe, expectedExe, expectedBundlePrefix)) {
+        if (!pathBelongsToBundleOrExe(exe, expectedExe, expectedBundlePrefix)) {
             continue;
         }
         if (kill(p, SIGTERM) == 0) {
@@ -545,11 +608,7 @@ static void terminateAndWaitVerifiedPids(NSArray<NSNumber *> *pids,
         if (!getProcessBsdInfo(p, &info, &exe) || info.pbi_status == SZOMB || info.pbi_uid != myUid) {
             continue;
         }
-        if (requireSuffixVdisplay) {
-            if (!exe || !([exe hasSuffix:@"/vdisplay"] || [exe isEqualToString:@"vdisplay"])) {
-                continue;
-            }
-        } else if (!pathBelongsToBundleOrExe(exe, expectedExe, expectedBundlePrefix)) {
+        if (!pathBelongsToBundleOrExe(exe, expectedExe, expectedBundlePrefix)) {
             continue;
         }
         (void)kill(p, SIGKILL);
@@ -609,11 +668,62 @@ static pid_t extractSessionPid(id keyOrNull, id entry) {
     return 0;
 }
 
+// Same lock protocol as withJournalLock() in src/chrome-prefs.mjs: an O_EXCL "<journal>.lock" file
+// holding "<pid>\n<epochMs>\n", evicted when its owner is dead or it is older than 10 s.
+static BOOL acquireJournalLock(NSString *lockPath) {
+    uint64_t deadline = monotonicNowMs() + 2000;
+    for (;;) {
+        int fd = open(lockPath.fileSystemRepresentation, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            struct timeval tv;
+            gettimeofday(&tv, NULL);
+            char buf[64];
+            int len = snprintf(buf, sizeof(buf), "%d\n%llu\n", (int)getpid(),
+                               (unsigned long long)tv.tv_sec * 1000ULL + (unsigned long long)(tv.tv_usec / 1000));
+            if (len > 0) (void)write(fd, buf, (size_t)len);
+            close(fd);
+            return YES;
+        }
+        if (errno != EEXIST) return NO;
+
+        BOOL stale = YES;
+        struct stat st;
+        if (stat(lockPath.fileSystemRepresentation, &st) == 0) {
+            NSString *raw = [NSString stringWithContentsOfFile:lockPath encoding:NSUTF8StringEncoding error:nil];
+            pid_t holder = (pid_t)[[[raw componentsSeparatedByString:@"\n"] firstObject] intValue];
+            double ageSec = difftime(time(NULL), st.st_mtime);
+            stale = (holder > 0 && !isPidAliveNonZombie(holder)) || ageSec > 10.0;
+        }
+        if (stale) {
+            unlink(lockPath.fileSystemRepresentation);
+            continue;
+        }
+        if (monotonicNowMs() >= deadline) return NO;
+        sleepMs(15);
+    }
+}
+
+static void reconcileJournalAndHostChromeLocked(NSString *journalPath,
+                                                NSString *canonicalBrowserExe,
+                                                NSString *bundlePrefix,
+                                                pid_t deadDaemonPid);
+
 static void reconcileJournalAndHostChrome(NSString *journalPath,
                                           NSString *canonicalBrowserExe,
                                           NSString *bundlePrefix,
                                           pid_t deadDaemonPid) {
     if (!journalPath || journalPath.length == 0) return;
+    NSString *lockPath = [journalPath stringByAppendingString:@".lock"];
+    // If a live JS session holds the lock past the deadline, skip: its own reconcile covers this.
+    if (!acquireJournalLock(lockPath)) return;
+    reconcileJournalAndHostChromeLocked(journalPath, canonicalBrowserExe, bundlePrefix, deadDaemonPid);
+    unlink(lockPath.fileSystemRepresentation);
+}
+
+static void reconcileJournalAndHostChromeLocked(NSString *journalPath,
+                                                NSString *canonicalBrowserExe,
+                                                NSString *bundlePrefix,
+                                                pid_t deadDaemonPid) {
     NSFileManager *fm = [NSFileManager defaultManager];
     if (![fm fileExistsAtPath:journalPath]) return;
 
@@ -713,7 +823,6 @@ static void performCrashRecovery(pid_t daemonPid,
                                  NSString *bundlePrefix,
                                  uint64_t browserStartSec,
                                  pid_t browserPgid,
-                                 pid_t vdisplayPid,
                                  NSString *journalPath) {
     uid_t myUid = getuid();
     pid_t selfPid = getpid();
@@ -740,7 +849,7 @@ static void performCrashRecovery(pid_t daemonPid,
     }
 
     if (browserIdentityValid && browserAlive) {
-        terminateAndWaitVerifiedPids(@[@(browserPid)], canonicalBrowserExe, nil, NO, 1500);
+        terminateAndWaitVerifiedPids(@[@(browserPid)], canonicalBrowserExe, nil, 1500);
     }
 
     BOOL shouldCleanPgid = NO;
@@ -774,13 +883,9 @@ static void performCrashRecovery(pid_t daemonPid,
                     [helperPids addObject:@(p)];
                 }
                 free(pids);
-                terminateAndWaitVerifiedPids(helperPids, canonicalBrowserExe, bundlePrefix, NO, 800);
+                terminateAndWaitVerifiedPids(helperPids, canonicalBrowserExe, bundlePrefix, 800);
             }
         }
-    }
-
-    if (vdisplayPid > 0 && vdisplayPid != selfPid) {
-        terminateAndWaitVerifiedPids(@[@(vdisplayPid)], nil, nil, YES, 1000);
     }
 
     reconcileJournalAndHostChrome(journalPath, canonicalBrowserExe, bundlePrefix, daemonPid);
@@ -838,7 +943,6 @@ static int runWatchdog(pid_t daemonPid,
                        NSString *rawBrowserExe,
                        uint64_t browserStartSec,
                        pid_t browserPgid,
-                       pid_t vdisplayPid,
                        NSString *journalPath) {
     NSString *canonicalExe = canonicalPath(rawBrowserExe);
     NSString *bundlePrefix = bundleRootPrefixForExe(canonicalExe);
@@ -904,7 +1008,7 @@ static int runWatchdog(pid_t daemonPid,
     }
     if (daemonDead || stdinEof) {
         close(kq);
-        performCrashRecovery(daemonPid, browserPid, canonicalExe, bundlePrefix, browserStartSec, browserPgid, vdisplayPid, journalPath);
+        performCrashRecovery(daemonPid, browserPid, canonicalExe, bundlePrefix, browserStartSec, browserPgid, journalPath);
         return 0;
     }
     if (browserDead) {
@@ -964,7 +1068,7 @@ static int runWatchdog(pid_t daemonPid,
         }
         if (daemonDead || stdinEof) {
             close(kq);
-            performCrashRecovery(daemonPid, browserPid, canonicalExe, bundlePrefix, browserStartSec, browserPgid, vdisplayPid, journalPath);
+            performCrashRecovery(daemonPid, browserPid, canonicalExe, bundlePrefix, browserStartSec, browserPgid, journalPath);
             return 0;
         }
         if (gotSignal || browserDead) {
@@ -1033,6 +1137,14 @@ int main(int argc, const char *argv[]) {
             }
             return runExcludeBackup(argv[2]);
         }
+        if (strcmp(cmd, "--tree-mem") == 0) {
+            if (argc < 3) {
+                emitErrorJSON(@"--tree-mem requires at least one <pid>", stderr);
+                return 1;
+            }
+            return runTreeMem(argc - 2, argv + 2);
+        }
+
         if (strcmp(cmd, "--flock") == 0) {
             if (argc < 3) {
                 emitErrorJSON(@"--flock requires <lockPath>", stderr);
@@ -1061,7 +1173,6 @@ int main(int argc, const char *argv[]) {
             uint64_t browserStartSec = 0;
             BOOL hasStartSec = NO;
             pid_t browserPgid = 0;
-            pid_t vdisplayPid = 0;
             NSString *journalPath = nil;
 
             for (int i = 2; i < argc; i++) {
@@ -1088,11 +1199,6 @@ int main(int argc, const char *argv[]) {
                         emitErrorJSON(@"Invalid --browser-pgid", stderr);
                         return 1;
                     }
-                } else if (strcmp(argv[i], "--vdisplay-pid") == 0 && i + 1 < argc) {
-                    if (!parsePositivePid(argv[++i], &vdisplayPid)) {
-                        emitErrorJSON(@"Invalid --vdisplay-pid", stderr);
-                        return 1;
-                    }
                 } else if (strcmp(argv[i], "--journal") == 0 && i + 1 < argc) {
                     journalPath = [NSString stringWithUTF8String:argv[++i]];
                 } else {
@@ -1106,7 +1212,7 @@ int main(int argc, const char *argv[]) {
                 return 1;
             }
 
-            return runWatchdog(daemonPid, browserPid, browserExe, browserStartSec, browserPgid, vdisplayPid, journalPath);
+            return runWatchdog(daemonPid, browserPid, browserExe, browserStartSec, browserPgid, journalPath);
         }
 
         emitErrorJSON([NSString stringWithFormat:@"Unknown subcommand: %s", cmd], stderr);

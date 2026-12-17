@@ -28,7 +28,7 @@ import {
 } from '../src/chrome-prefs.mjs';
 import {
   validateProfileName,
-  profileSerialForName,
+  displaySerialForPool,
   resolveProfilePaths,
   createProfile,
 } from '../src/profiles.mjs';
@@ -409,12 +409,13 @@ test('engine-guard binary handles policy, libproc, flock leases, and Time Machin
   assert.equal(ranAfterThrow, 'acquired');
 });
 
-test('namespaced vdisplay serials and profile path-safety guards isolate roots and block traversal', (t) => {
-  const s1 = profileSerialForName('default', '/tmp/root-a');
-  const s2 = profileSerialForName('default', '/tmp/root-b');
-  const s1Again = profileSerialForName('default', '/tmp/root-a');
+test('fixed per-resolution shared-display serials and profile path-safety guards isolate roots and block traversal', (t) => {
+  const s1 = displaySerialForPool('1440x900@2', '/tmp/root-a');
+  const s2 = displaySerialForPool('1440x900@2', '/tmp/root-b');
+  const s1Again = displaySerialForPool('1440x900@2');
+  assert.equal(s1, s2);
   assert.equal(s1, s1Again);
-  assert.notEqual(s1, s2);
+  assert.notEqual(s1, displaySerialForPool('1920x1200@2', '/tmp/root-a'));
   assert.ok(s1 >= 2 && s1 <= 0xffffffff);
   assert.ok(s2 >= 2 && s2 <= 0xffffffff);
 
@@ -440,12 +441,17 @@ test('namespaced vdisplay serials and profile path-safety guards isolate roots a
   assert.ok(isSubPath(parsed.paths.downloadsDir, parsed.paths.dir));
   assert.ok(isSubPath(parsed.paths.userDataDir, parsed.paths.dir));
   assert.match(parsed.paths.lockPath, /\.profile\.lock$/);
+  // Credential stores and geo state are strictly profile-local.
+  for (const key of ['vaultPath', 'passkeysPath', 'geoStatePath']) {
+    assert.ok(isSubPath(parsed.paths[key], parsed.paths.dir), `${key} must live inside the profile dir`);
+  }
+  assert.equal(parsed.paths.serial, undefined);
 
   assert.equal(typeof unregisterFromLaunchServices, 'function');
   assert.equal(typeof HOST_PLIST_JOURNAL_PATH, 'string');
 });
 
-test('SIGKILL daemon fault injection leaves zero orphans, isolates crashpad/env, and recovers on restart', { timeout: 60000 }, async (t) => {
+test('SIGKILL daemon fault injection kills only its own Chrome, keeps the shared display for survivors, and recovers', { timeout: 90000 }, async (t) => {
   const tmpHome = makeTempDir('sb-fi-home-');
   const tmpSock = fs.mkdtempSync('/tmp/sb-fi-');
   const sentinelSecret = 'sk-ant-test-secret-must-not-leak-to-chrome';
@@ -479,12 +485,19 @@ test('SIGKILL daemon fault injection leaves zero orphans, isolates crashpad/env,
     fs.rmSync(tmpSock, { recursive: true, force: true });
   });
 
-  // Ensure profile exists and open an inline data URL (no external network required)
-  await runSb(['profile', 'create', 'faulttest', '--theme-color', '#2A6FDB', '--use', '--json']);
+  // Two profiles share one virtual display (geo off: no external network required).
+  await runSb(['profile', 'create', 'faulttest', '--theme-color', '#2A6FDB', '--geo', 'off', '--use', '--json']);
+  await runSb(['profile', 'create', 'survivor', '--geo', 'off', '--window-size', '1280x800', '--json']);
   await runSb(['-p', 'faulttest', 'open', 'data:text/html,<title>FaultTestOne</title><h1>one</h1>', '--json']);
+  await runSb(['-p', 'survivor', 'open', 'data:text/html,<title>Survivor</title><h1>two</h1>', '--json']);
 
+  const survivorStatus = JSON.parse(await runSb(['-p', 'survivor', 'status', '--json']));
   const statusRaw = await runSb(['-p', 'faulttest', 'status', '--json']);
   const status = JSON.parse(statusRaw);
+  assert.equal(status.browser.vdisplay.shared, true);
+  assert.equal(status.browser.vdisplay.displayId, survivorStatus.browser.vdisplay.displayId);
+  assert.equal(status.browser.vdisplay.pid, survivorStatus.browser.vdisplay.pid);
+  assert.equal(status.browser.vdisplay.hiDPI, true);
   assert.equal(status.running, true);
   assert.equal(status.browserRunning, true);
   const daemonPid = status.pid;
@@ -515,29 +528,36 @@ test('SIGKILL daemon fault injection leaves zero orphans, isolates crashpad/env,
     `Expected chrome_crashpad_handler with --database=${realCrashpadDir}, saw: ${allPs.filter((l) => l.includes('chrome_crashpad_handler')).join(' | ')}`,
   );
 
-  // Verify host Chrome plist is clean while running
+  // Verify host Chrome plist is clean while running. Each Chrome launch may rewrite
+  // LastRunAppBundlePath shortly after startup; the journaled restore timers repair it within seconds.
   const kernelBundle = path.join(PKG_ROOT, 'browser', 'kernel', 'engine.noindex', 'Google Chrome.app');
+  const plistDeadline = Date.now() + 8000;
+  while (Date.now() < plistDeadline && isStealthBrowserChromePath(readHostChromeBundlePath(), kernelBundle)) {
+    await new Promise((r) => setTimeout(r, 200));
+  }
   assert.equal(isStealthBrowserChromePath(readHostChromeBundlePath(), kernelBundle), false);
 
   // Inject SIGKILL directly into daemon process!
   process.kill(daemonPid, 'SIGKILL');
 
-  // Watchdog must kill orphaned Chrome + vdisplay and reconcile host plist within <= 8s
+  // The watchdog must kill only the orphaned Chrome of the dead daemon within <= 8s. The shared
+  // virtual display belongs to the coordinator and must keep serving the surviving profile.
   const journalPath = path.join(tmpHome, 'host-chrome-plist.journal.json');
   const deadline = Date.now() + 8000;
   let chromeDead = false;
-  let vdisplayDead = false;
-  let journalGone = false;
   while (Date.now() < deadline) {
     chromeDead = !inspectProcess(chromePid).alive;
-    vdisplayDead = !inspectProcess(vdisplayPid).alive;
-    journalGone = !fs.existsSync(journalPath);
-    if (chromeDead && vdisplayDead && journalGone) break;
+    if (chromeDead) break;
     await new Promise((r) => setTimeout(r, 150));
   }
   assert.equal(chromeDead, true, `Chrome pid=${chromePid} survived daemon SIGKILL past 8s`);
-  assert.equal(vdisplayDead, true, `vdisplay pid=${vdisplayPid} survived daemon SIGKILL past 8s`);
-  assert.equal(journalGone, true, `Watchdog journal ${journalPath} survived daemon SIGKILL past 8s`);
+  await new Promise((r) => setTimeout(r, 1200));
+  assert.equal(inspectProcess(vdisplayPid).alive, true, 'shared vdisplay must survive one daemon crash');
+  assert.equal(inspectProcess(survivorStatus.browser.pid).alive, true, 'surviving profile Chrome must keep running');
+  const survivorAfter = JSON.parse(await runSb(['-p', 'survivor', 'status', '--json']));
+  assert.equal(survivorAfter.browserRunning, true);
+  assert.equal(survivorAfter.browser.vdisplay.displayId, survivorStatus.browser.vdisplay.displayId);
+  assert.equal(JSON.parse(await runSb(['-p', 'survivor', 'title', '--json'])).title, 'Survivor');
   assert.equal(isStealthBrowserChromePath(readHostChromeBundlePath(), kernelBundle), false);
 
   // Immediate restart after SIGKILL crash must self-heal SingletonLock and succeed
@@ -549,12 +569,22 @@ test('SIGKILL daemon fault injection leaves zero orphans, isolates crashpad/env,
   assert.equal(statusAfter.browserRunning, true);
   assert.notEqual(statusAfter.browser?.pid, chromePid);
 
-  await runSb(['-p', 'faulttest', 'stop', '--json']);
-  stoppedCleanly = true;
+  // The restarted profile rejoins the same shared display.
+  assert.equal(statusAfter.browser.vdisplay.pid, vdisplayPid);
 
+  // Stopping one profile keeps the display; stopping all leaves zero processes and no journal.
+  await runSb(['-p', 'faulttest', 'stop', '--json']);
   assert.equal(inspectProcess(statusAfter.pid).alive, false);
   assert.equal(inspectProcess(statusAfter.browser.pid).alive, false);
-  assert.equal(inspectProcess(statusAfter.browser.vdisplay.pid).alive, false);
+  assert.equal(inspectProcess(vdisplayPid).alive, true);
+
+  const stopAll = JSON.parse(await runSb(['stop', '--all', '--json']));
+  stoppedCleanly = true;
+  assert.equal(stopAll.coordinatorStopped, true);
+  assert.equal(inspectProcess(survivorStatus.pid).alive, false);
+  assert.equal(inspectProcess(survivorStatus.browser.pid).alive, false);
+  assert.equal(inspectProcess(vdisplayPid).alive, false);
+  assert.equal(fs.existsSync(journalPath), false, `Host plist journal ${journalPath} survived stop --all`);
   assert.equal(isStealthBrowserChromePath(readHostChromeBundlePath(), kernelBundle), false);
 });
 

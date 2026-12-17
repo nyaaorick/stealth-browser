@@ -1,4 +1,6 @@
 // src/vdisplay.mjs — Manage the macOS offscreen virtual display helper (./runtime/bin/vdisplay).
+// Display helpers are owned exclusively by src/coordinator.mjs (shared pool); browser launches
+// lease them through src/coordinator-client.mjs and never stop a helper themselves.
 
 import { spawn, execFileSync } from 'node:child_process';
 import { VDISPLAY_BIN, hasVdisplayBinary } from './runtime.mjs';
@@ -49,6 +51,7 @@ export function startVirtualDisplay(opts = {}) {
     let settled = false;
     let stdoutBuf = '';
     let stderrBuf = '';
+    const exited = new Promise((res) => child.once('exit', () => res()));
 
     const stop = () => new Promise((res) => {
       if (child.exitCode !== null || child.signalCode !== null) {
@@ -77,37 +80,62 @@ export function startVirtualDisplay(opts = {}) {
       });
     }, START_TIMEOUT_MS);
 
+    // Line 1 is the ready geometry; later lines are `{"event":"geometry",...}` updates emitted when
+    // macOS rearranges displays (another display added/removed, main display resized).
+    let handle = null;
+    const geometryListeners = [];
+    const onLine = (line) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        try {
+          const info = JSON.parse(line);
+          if (!info.ok) {
+            stop().finally(() => reject(new Error(info.error || 'vdisplay reported failure')));
+            return;
+          }
+          handle = {
+            displayId: info.displayId,
+            x: info.x,
+            y: info.y,
+            width: info.width,
+            height: info.height,
+            pixelWidth: info.pixelWidth ?? (info.width * (info.scale || scale)),
+            pixelHeight: info.pixelHeight ?? (info.height * (info.scale || scale)),
+            scale: info.scale,
+            refreshRate: info.refreshRate ?? refresh,
+            serial: info.serial ?? serial ?? 1,
+            hiDPI: typeof info.hiDPI === 'boolean' ? info.hiDPI : null,
+            wideGamut: typeof info.wideGamut === 'boolean' ? info.wideGamut : null,
+            colorSpace: typeof info.colorSpace === 'string' ? info.colorSpace : null,
+            pid: child.pid,
+            stop,
+            exited,
+            onGeometry: (fn) => { geometryListeners.push(fn); },
+          };
+          resolve(handle);
+        } catch (err) {
+          stop().finally(() => reject(new Error(`Invalid vdisplay output "${line}": ${err.message}`)));
+        }
+        return;
+      }
+      if (!handle) return;
+      try {
+        const msg = JSON.parse(line);
+        if (msg.event !== 'geometry') return;
+        Object.assign(handle, { x: msg.x, y: msg.y, width: msg.width, height: msg.height });
+        for (const fn of geometryListeners) fn({ x: msg.x, y: msg.y, width: msg.width, height: msg.height });
+      } catch { /* ignore malformed helper output */ }
+    };
+
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk) => {
-      if (settled) return;
       stdoutBuf += chunk;
-      const nl = stdoutBuf.indexOf('\n');
-      if (nl === -1) return;
-      const line = stdoutBuf.slice(0, nl).trim();
-      settled = true;
-      clearTimeout(timer);
-      try {
-        const info = JSON.parse(line);
-        if (!info.ok) {
-          stop().finally(() => reject(new Error(info.error || 'vdisplay reported failure')));
-          return;
-        }
-        resolve({
-          displayId: info.displayId,
-          x: info.x,
-          y: info.y,
-          width: info.width,
-          height: info.height,
-          pixelWidth: info.pixelWidth ?? (info.width * (info.scale || scale)),
-          pixelHeight: info.pixelHeight ?? (info.height * (info.scale || scale)),
-          scale: info.scale,
-          refreshRate: info.refreshRate ?? refresh,
-          serial: info.serial ?? serial ?? 1,
-          pid: child.pid,
-          stop,
-        });
-      } catch (err) {
-        stop().finally(() => reject(new Error(`Invalid vdisplay output "${line}": ${err.message}`)));
+      let nl;
+      while ((nl = stdoutBuf.indexOf('\n')) !== -1) {
+        const line = stdoutBuf.slice(0, nl).trim();
+        stdoutBuf = stdoutBuf.slice(nl + 1);
+        if (line) onLine(line);
       }
     });
 

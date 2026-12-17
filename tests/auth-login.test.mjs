@@ -355,6 +355,10 @@ test('end-to-end sb login, vault import/save, TOTP, iframe, CAPTCHA halt, and We
     fs.rmSync(tmpSock, { recursive: true, force: true });
   });
 
+  // Deterministic launch (no GeoIP lookups) plus a second profile to prove account isolation.
+  await runSbWithEnv(['profile', 'update', 'default', '--geo', 'off', '--json'], env);
+  await runSbWithEnv(['profile', 'create', 'other', '--geo', 'off', '--json'], env);
+
   // 1. Single-step login with --pass-stdin + --save
   await runSbWithEnv(['open', `${srv.baseUrl}/login-single`, '--json'], env);
   const s1 = JSON.parse(
@@ -369,8 +373,12 @@ test('end-to-end sb login, vault import/save, TOTP, iframe, CAPTCHA halt, and We
   assert.equal(s1.saved, true);
   assert.equal(s1.source, 'inline');
 
-  const vaultFile = path.join(tmpHome, 'vault.json');
+  // Saved credentials land in the profile-local vault, never in a global store.
+  const vaultFile = path.join(tmpHome, 'profiles', 'default', 'vault.json');
   assert.equal(fs.statSync(vaultFile).mode & 0o777, 0o600);
+  assert.equal(fs.existsSync(path.join(tmpHome, 'vault.json')), false);
+  const otherVault = JSON.parse((await runSbWithEnv(['-p', 'other', 'vault', 'list', '--json'], env)).stdout);
+  assert.equal(otherVault.total, 0, 'another profile must not see this profile\'s vault');
 
   const vaultList = JSON.parse((await runSbWithEnv(['vault', 'list', '--json'], env)).stdout);
   assert.equal(vaultList.total, 1);
@@ -432,8 +440,11 @@ test('end-to-end sb login, vault import/save, TOTP, iframe, CAPTCHA halt, and We
   assert.equal(enrollRes.passkey.rpId, 'localhost');
   assert.equal(enrollRes.passkey.privateKey, undefined);
 
-  const pkFile = path.join(tmpHome, 'passkeys.json');
+  const pkFile = path.join(tmpHome, 'profiles', 'default', 'passkeys.json');
   assert.equal(fs.statSync(pkFile).mode & 0o777, 0o600);
+  assert.equal(fs.existsSync(path.join(tmpHome, 'passkeys.json')), false);
+  const otherPk = JSON.parse((await runSbWithEnv(['-p', 'other', 'passkey', 'list', '--json'], env)).stdout);
+  assert.equal(otherPk.total, 0, 'another profile must not see this profile\'s passkeys');
   const pkListed = listPasskeys({ passkeysPath: pkFile });
   assert.equal(pkListed.length, 1);
   assert.equal(pkListed[0].privateKey, undefined);

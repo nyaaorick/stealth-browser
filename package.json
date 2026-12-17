@@ -31,7 +31,7 @@
     "sync-chrome:check": "node scripts/sync-chrome-kernel.mjs --check",
     "doctor": "node bin/cli.mjs doctor",
     "fingerprint": "node bin/cli.mjs doctor --fingerprint",
-    "test": "node --test tests/engine-isolation.test.mjs tests/auth-login.test.mjs tests/low-ram-tabs.test.mjs tests/kernel-fetch.test.mjs",
+    "test": "node --test --test-concurrency=1 tests/engine-isolation.test.mjs tests/auth-login.test.mjs tests/low-ram-tabs.test.mjs tests/kernel-fetch.test.mjs tests/profile-isolation.test.mjs tests/geo.test.mjs tests/coordinator.test.mjs tests/multi-profile-live.test.mjs",
     "build:app": "node scripts/build-macos-app.mjs",
     "sign:app": "bash scripts/sign-macos.sh",
     "build:dmg": "bash scripts/build-dmg.sh"

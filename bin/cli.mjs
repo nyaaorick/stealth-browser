@@ -44,6 +44,7 @@ import {
   setActiveProfileName,
   resolveProfilePaths,
   ensureDefaultProfile,
+  ensureProfile,
   profileExists,
   getProfile,
   createProfile,
@@ -51,7 +52,17 @@ import {
   listProfiles,
   cloneProfile,
   deleteProfile,
+  validateGrantOrigin,
 } from '../src/profiles.mjs';
+import {
+  GeoError,
+  resolveProfileGeo,
+  refreshGeoStateForConfig,
+  storedGeoSnapshot,
+  toGeoSnapshot,
+  formatGeoRegion,
+} from '../src/geo.mjs';
+import { coordinatorStats, isCoordinatorRunning } from '../src/coordinator-client.mjs';
 import { runWatch } from '../src/watch.mjs';
 import { resolveCallerMeta } from '../src/caller.mjs';
 import {
@@ -63,6 +74,7 @@ import {
 } from '../src/chrome-prefs.mjs';
 import {
   checkForcedChromePolicy,
+  measureProcessTrees,
   withProfileLease,
 } from '../src/engine-guard.mjs';
 import {
@@ -80,26 +92,56 @@ import {
 
 const DAEMON_ENTRY = path.join(PKG_ROOT, 'src', 'daemon.mjs');
 
+// Invalid invocation (exit code 2), as opposed to a failed target (exit code 1).
+class UsageError extends Error {}
+
+// Streaming, interactive, credential-bearing, or non-profile commands cannot fan out to several profiles.
+const BATCH_UNSUPPORTED = new Set([
+  'watch', 'view', 'login', 'vault', 'passkey', 'open-external', 'profile', 'kernel', 'doctor', 'ps', 'help',
+]);
+const BATCH_COLD_START_LIMIT = 4;
+const BATCH_RPC_LIMIT = 8;
+
 function printHelp() {
   console.log(`stealth-browser (sb) — isolated genuine Chrome kernel CLI with multi-profile (user-data-chrome/), live viewer & auto-sleep daemon
 
 Usage:
   sb [-p <profile>] <command> [args] [--json]
+  sb -p a,b,c <command> | sb --profiles a,b,c <command> | sb --all-running <command>
 
 Global Options:
-  -p, --profile <name>          Target a specific profile for this command (default: active profile)
+  -p, --profile <name>          Target one profile for this command without changing the active default
+                                (SB_PROFILE_NAME=<name> does the same; a missing profile is an error)
+  -p a,b,c | --profiles a,b,c   Run the command on several profiles in parallel (bounded: ${BATCH_COLD_START_LIMIT} cold starts / ${BATCH_RPC_LIMIT} RPCs)
+  --all-running                 Run the command on every profile whose daemon is running (never wakes sleeping ones)
+                                Batch output is input-ordered JSON { version, command, ok, summary, results };
+                                exit 0 = all ok, 1 = a target failed, 2 = invalid usage
   --json                        Output machine-readable JSON
   -h, --help                    Show this help message
 
-Profiles (L1 isolated cookies/logins + L2 proxy/timezone/locale/windowSize):
+Profiles (each profile = its own Chrome data, vault.json, passkeys.json, proxy and geo settings):
+  ps [--json]                   List running profiles: daemon/Chrome PID, Chrome RSS, tabs, state, geo, caller, URL
+                                (plus shared coordinator / virtual display overhead; never wakes a profile)
   profile list                  List all profiles, active marker, live daemon status, and L2 settings
-  profile create <name> [--proxy <url>] [--tz <iana>] [--locale <tag>] [--window-size <WxH>] [--download-dir <path>] [--theme-color <hex>] [--pref <k=v>] [--notes <text>] [--use]
+  profile create <name> [--proxy <url>] [--geo auto|manual|off] [--tz <iana>] [--geolocation <lat,lon>] [--locale <tag>] [--window-size <WxH>] [--download-dir <path>] [--theme-color <hex>] [--pref <k=v>] [--notes <text>] [--use]
                                 Create a new isolated profile (pass --use to make it active)
-  profile update <name> [--proxy <url|none>] [--tz <iana|none>] [--locale <tag|none>] [--window-size <WxH|none>] [--download-dir <path|none>] [--theme-color <hex|none>] [--pref <k=v>] [--clear-prefs] [--notes <text|none>]
+  profile ensure <name> [same flags as create]
+                                Create the profile only if it is missing (idempotent; never starts Chrome)
+  profile update <name> [--proxy <url|none>] [--geo auto|manual|off] [--tz <iana|none>] [--geolocation <lat,lon|none>] [--locale <tag|none>] [--window-size <WxH|none>] [--download-dir <path|none>] [--theme-color <hex|none>] [--pref <k=v>] [--clear-prefs] [--notes <text|none>]
                                 Update or clear ("none") L2 settings & managed Chrome prefs
   profile use <name>            Set the sticky default profile
-  profile clone <src> <dst>     Clone a stopped profile (L2 config + Chromium user-data) to a new name
+  profile clone <src> <dst> [--include-secrets] [--include-browser-state]
+                                Clone configuration only (no cookies, vault, passkeys, or proxy credentials) unless
+                                --include-secrets (vault + passkeys + proxy credentials) and/or
+                                --include-browser-state (Chrome user data; source must be stopped) is passed
   profile rm <name> [--force]   Stop daemon if running and delete profile (--force resets "default")
+
+Network Location (resolved only at browser launch and on explicit "geo sync"; locale is never changed):
+  geo status                    Show the profile's geo mode and last resolved region / timezone / egress IP
+  geo sync                      Re-resolve the egress location through the profile's network route and apply it
+                                natively (reports restartRequired when a running browser must be restarted)
+  geo grant <origin>            Allow geolocation for one exact origin (default permission stays "prompt")
+  geo revoke <origin>           Remove a previously granted origin
 
 Lifecycle & Kernel Management:
   kernel status                 Show pinned Chrome kernel lock & local installation status
@@ -115,7 +157,8 @@ Lifecycle & Kernel Management:
   status                        Show daemon / browser / virtual-display status for target profile (never auto-starts)
   start [--visible] [--idle-ms <ms>] [--max-active-tabs <n>]
                                 Start daemon + headed browser (offscreen virtual display by default; --visible for main desktop)
-  stop [--all]                  Close browser (CDP Browser.close), destroy virtual display, exit daemon (0 RAM)
+  stop [--all] [--force]        Close browser (CDP Browser.close), release the shared display lease, exit daemon;
+                                once every profile is stopped nothing keeps running (0 RAM)
 
 Live Preview & Human Takeover:
   watch|view [--fps <n>] [--proto ansi|kitty]
@@ -202,12 +245,14 @@ async function handleVaultCommand(rest, flags) {
     printVaultHelp();
     return;
   }
+  // Vaults are strictly per profile: resolve the target profile before touching any store.
+  const { vaultPath } = resolveTargetProfile(flags).paths;
 
   switch (subcmd) {
     case 'import': {
       const csvPath = args[0];
       if (!csvPath) throw new Error('Usage: sb vault import <csvPath>');
-      const res = importVaultCsv(csvPath);
+      const res = importVaultCsv(csvPath, { vaultPath });
       if (flags.json) {
         console.log(JSON.stringify(res, null, 2));
         return;
@@ -234,7 +279,7 @@ async function handleVaultCommand(rest, flags) {
         password,
         totpSecret: flags.totpSecret,
         notes: flags.notes,
-      });
+      }, { vaultPath });
       if (flags.json) {
         console.log(JSON.stringify(added, null, 2));
         return;
@@ -245,7 +290,7 @@ async function handleVaultCommand(rest, flags) {
 
     case 'list':
     case 'ls': {
-      const entries = listVaultEntries({ domain: args[0] });
+      const entries = listVaultEntries({ domain: args[0], vaultPath });
       if (flags.json) {
         console.log(JSON.stringify({ entries, total: entries.length }, null, 2));
         return;
@@ -269,7 +314,7 @@ async function handleVaultCommand(rest, flags) {
     case 'totp': {
       const target = args[0];
       if (!target) throw new Error('Usage: sb vault totp <domain-or-url> [--user <u>]');
-      const { entry } = getVaultEntryForLogin(target, { username: flags.user });
+      const { entry } = getVaultEntryForLogin(target, { username: flags.user, vaultPath });
       if (!entry) {
         throw new Error(`No vault entry matched "${target}"${flags.user ? ` for user "${flags.user}"` : ''}.`);
       }
@@ -291,7 +336,7 @@ async function handleVaultCommand(rest, flags) {
     case 'remove': {
       const selector = args[0];
       if (!selector) throw new Error('Usage: sb vault rm <id-or-domain> [--user <u>]');
-      const res = removeVaultEntry(selector, { username: flags.user });
+      const res = removeVaultEntry(selector, { username: flags.user, vaultPath });
       if (flags.json) {
         console.log(JSON.stringify(res, null, 2));
         return;
@@ -311,11 +356,12 @@ async function handlePasskeyLocalCommand(rest, flags) {
     printPasskeyHelp();
     return;
   }
+  const { passkeysPath } = resolveTargetProfile(flags).paths;
 
   switch (subcmd) {
     case 'list':
     case 'ls': {
-      const passkeys = listPasskeys({ rpId: args[0] });
+      const passkeys = listPasskeys({ rpId: args[0], passkeysPath });
       if (flags.json) {
         console.log(JSON.stringify({ passkeys, total: passkeys.length }, null, 2));
         return;
@@ -340,7 +386,7 @@ async function handlePasskeyLocalCommand(rest, flags) {
     case 'remove': {
       const target = args[0];
       if (!target) throw new Error('Usage: sb passkey rm <id-or-rpId>');
-      const res = removePasskey(target);
+      const res = removePasskey(target, { passkeysPath });
       if (flags.json) {
         console.log(JSON.stringify(res, null, 2));
         return;
@@ -360,14 +406,21 @@ function printProfileHelp() {
 Subcommands:
   list                                    List all profiles with active marker and live daemon status
   create <name> [L2 flags] [--use]        Create a new isolated profile
+  ensure <name> [L2 flags] [--use]        Create the profile only if missing (idempotent; never starts Chrome)
   update <name> [L2 flags]                Update L2 settings (pass "none" to clear a field)
   use <name>                              Set the sticky active profile
-  clone <src> <dst>                       Clone a stopped profile to a new name
+  clone <src> <dst> [--include-secrets] [--include-browser-state]
+                                          Clone configuration only by default (separate account identity);
+                                          --include-secrets copies vault, passkeys and proxy credentials,
+                                          --include-browser-state copies Chrome user data (stopped source only)
   rm <name> [--force]                     Stop daemon if running and delete profile
 
 L2 Flags:
-  --proxy <url|none>                      HTTP/HTTPS/SOCKS5/SOCKS4 proxy URL
-  --tz, --timezone <iana|none>            IANA timezone (e.g. America/New_York, Asia/Tokyo)
+  --proxy <url|none>                      HTTP/HTTPS proxy URL (credentials allowed) or unauthenticated SOCKS5/SOCKS4
+  --geo <auto|manual|off>                 auto = follow the network egress (default for new profiles),
+                                          manual = use --tz / --geolocation, off = host-native
+  --tz, --timezone <iana|none>            IANA timezone (e.g. America/New_York, Asia/Tokyo); implies --geo manual
+  --geolocation <lat,lon[,acc]|none>      Manual coordinates (geo mode "manual")
   --locale <bcp47|none>                   BCP-47 locale tag (e.g. en-US, ja-JP)
   --window-size <WxH|none>                Window size (e.g. 1440x900, 1280x800)
   --download-dir <path|none>              Default download directory for Chrome Default/Preferences
@@ -393,7 +446,7 @@ function sendRpc(socketPath, cmd, params = {}, timeoutMs = 60000, meta = undefin
     }, timeoutMs);
 
     conn.once('connect', () => {
-      const payload = { id: 1, cmd, params, ...(meta ? { meta } : {}) };
+      const payload = { id: `${process.pid}-${Date.now().toString(36)}`, cmd, params, ...(meta ? { meta } : {}) };
       conn.write(`${JSON.stringify(payload)}\n`);
     });
 
@@ -452,6 +505,8 @@ async function probeProfileDaemon(socketPath) {
     const st = await sendRpc(socketPath, 'status', {}, 2000);
     return {
       running: true,
+      status: st,
+      geo: st.geo || null,
       browserRunning: Boolean(st.browserRunning),
       tabsCount: Number(st.tabsCount) || 0,
       mode: st.browser?.mode || (st.browserRunning ? 'running' : 'sleeping'),
@@ -488,11 +543,11 @@ function isPidAlive(pid) {
   }
 }
 
-async function stopDaemonAtSocket(socketPath) {
+async function stopDaemonAtSocket(socketPath, { force = false } = {}) {
   if (!(await isDaemonAlive(socketPath))) {
     return { stopped: true, alreadyStopped: true, socket: socketPath };
   }
-  const data = await sendRpc(socketPath, 'stop', {}, 15000, resolveCallerMeta());
+  const data = await sendRpc(socketPath, 'stop', force ? { force: true } : {}, 15000, resolveCallerMeta());
   const pid = Number.isInteger(data?.pid) && data.pid > 0 ? data.pid : null;
   // Wait for both socket unlink and daemon PID exit so Chrome close & host plist restore complete.
   const deadline = Date.now() + 10000;
@@ -574,7 +629,10 @@ function sanitizeProfileSummary(profile) {
   return {
     name: profile.name,
     proxy: profile.config.proxyRedacted,
+    geoMode: profile.config.geoMode,
     timezoneId: profile.config.timezoneId,
+    geolocation: profile.config.geolocation,
+    geoGrants: profile.config.geoGrants,
     locale: profile.config.locale,
     windowSize: profile.config.windowSize,
     downloadDir: profile.config.downloadDir,
@@ -623,6 +681,8 @@ async function handleProfileCommand(rest, flags) {
           socketPath: p.paths.socketPath,
           pid: live.pid,
           proxy: p.config.proxyRedacted,
+          geoMode: p.config.geoMode,
+          geo: live.geo || storedGeoSnapshot(p.config, p.paths.geoStatePath),
           timezoneId: p.config.timezoneId,
           locale: p.config.locale,
           windowSize: p.config.windowSize,
@@ -644,22 +704,24 @@ async function handleProfileCommand(rest, flags) {
         item.name,
         item.status,
         item.proxy || '-',
-        item.timezoneId || '-',
+        item.geoMode,
+        item.geo?.timezoneId || item.timezoneId || '-',
         item.locale || '-',
         item.windowSize || '-',
         item.notes || '-',
       ]);
       console.log(formatTable(
-        [' ', 'NAME', 'STATUS', 'PROXY', 'TIMEZONE', 'LOCALE', 'WINDOW', 'NOTES'],
+        [' ', 'NAME', 'STATUS', 'PROXY', 'GEO', 'TIMEZONE', 'LOCALE', 'WINDOW', 'NOTES'],
         tableRows,
       ));
       return;
     }
 
-    case 'create': {
+    case 'create':
+    case 'ensure': {
       const name = args[0];
       if (!name) {
-        throw new Error('Usage: sb profile create <name> [--proxy <url>] [--tz <iana>] [--locale <tag>] [--window-size <WxH>] [--download-dir <path>] [--theme-color <hex>] [--pref <k=v>] [--notes <text>] [--use]');
+        throw new Error(`Usage: sb profile ${subcmd} <name> [--proxy <url>] [--geo auto|manual|off] [--tz <iana>] [--geolocation <lat,lon>] [--locale <tag>] [--window-size <WxH>] [--download-dir <path>] [--theme-color <hex>] [--pref <k=v>] [--notes <text>] [--use]`);
       }
       let initialPrefs = null;
       if (flags.prefAssignments?.length) {
@@ -669,16 +731,21 @@ async function handleProfileCommand(rest, flags) {
           setPrefByPath(initialPrefs, dotPath, value);
         }
       }
-      const created = createProfile(name, {
+      const createOpts = {
         proxy: flags.proxy,
+        geoMode: flags.geoMode,
         timezoneId: flags.timezoneId,
+        geolocation: flags.geolocation,
         locale: flags.locale,
         windowSize: flags.windowSize,
         downloadDir: flags.downloadDir,
         themeColor: flags.themeColor,
         prefs: initialPrefs,
         notes: flags.notes,
-      });
+      };
+      // `ensure` is idempotent: an existing profile is returned untouched and Chrome is never started.
+      const existed = subcmd === 'ensure' && profileExists(validateProfileName(name));
+      const created = subcmd === 'ensure' ? ensureProfile(name, createOpts) : createProfile(name, createOpts);
       let active = getActiveProfileName() === created.name;
       if (flags.use) {
         setActiveProfileName(created.name);
@@ -686,7 +753,7 @@ async function handleProfileCommand(rest, flags) {
       }
 
       const payload = {
-        created: created.name,
+        ...(subcmd === 'ensure' ? { ensured: created.name, created: !existed } : { created: created.name }),
         active,
         profile: sanitizeProfileSummary(created),
       };
@@ -694,10 +761,15 @@ async function handleProfileCommand(rest, flags) {
         console.log(JSON.stringify(payload, null, 2));
         return;
       }
+      if (existed) {
+        console.log(`Profile "${created.name}" already exists${active ? ' (active)' : ''}.`);
+        return;
+      }
       console.log(`Created profile "${created.name}"${active ? ' (now active)' : ''}.`);
       const cfg = created.config;
       const details = [
         cfg.proxyRedacted ? `proxy=${cfg.proxyRedacted}` : null,
+        `geo=${cfg.geoMode}`,
         cfg.timezoneId ? `tz=${cfg.timezoneId}` : null,
         cfg.locale ? `locale=${cfg.locale}` : null,
         cfg.windowSize ? `window=${cfg.windowSize}` : null,
@@ -715,12 +787,14 @@ async function handleProfileCommand(rest, flags) {
     case 'update': {
       const name = args[0];
       if (!name) {
-        throw new Error('Usage: sb profile update <name> [--proxy <url|none>] [--tz <iana|none>] [--locale <tag|none>] [--window-size <WxH|none>] [--download-dir <path|none>] [--theme-color <hex|none>] [--pref <k=v>] [--clear-prefs] [--notes <text|none>]');
+        throw new Error('Usage: sb profile update <name> [--proxy <url|none>] [--geo auto|manual|off] [--tz <iana|none>] [--geolocation <lat,lon|none>] [--locale <tag|none>] [--window-size <WxH|none>] [--download-dir <path|none>] [--theme-color <hex|none>] [--pref <k=v>] [--clear-prefs] [--notes <text|none>]');
       }
       const validName = validateProfileName(name);
       const targetPaths = resolveProfilePaths(validName);
       const patch = {};
       if (flags.hasProxy) patch.proxy = flags.proxy;
+      if (flags.geoMode !== undefined) patch.geoMode = flags.geoMode;
+      if (flags.hasGeolocation) patch.geolocation = flags.geolocation;
       if (flags.hasTimezoneId) patch.timezoneId = flags.timezoneId;
       if (flags.hasLocale) patch.locale = flags.locale;
       if (flags.hasWindowSize) patch.windowSize = flags.windowSize;
@@ -732,7 +806,7 @@ async function handleProfileCommand(rest, flags) {
       }
 
       if (Object.keys(patch).length === 0) {
-        throw new Error('Nothing to update. Provide at least one of: --proxy, --tz, --locale, --window-size, --download-dir, --theme-color, --pref, --clear-prefs, --notes.');
+        throw new Error('Nothing to update. Provide at least one of: --proxy, --geo, --tz, --geolocation, --locale, --window-size, --download-dir, --theme-color, --pref, --clear-prefs, --notes.');
       }
 
       const updated = await withProfileLease(targetPaths.lockPath, async () => {
@@ -750,6 +824,12 @@ async function handleProfileCommand(rest, flags) {
         return updateProfile(validName, finalPatch);
       });
       const running = await isDaemonAlive(updated.paths.socketPath);
+      // Keep the persisted geo metadata coherent with the new mode (file write only; no lookup).
+      if (!running) {
+        try {
+          refreshGeoStateForConfig(updated.config, updated.paths.geoStatePath);
+        } catch { /* best effort */ }
+      }
       const payload = {
         updated: updated.name,
         restartRequired: running,
@@ -762,7 +842,7 @@ async function handleProfileCommand(rest, flags) {
       console.log(`Updated profile "${updated.name}".`);
       const cfg = updated.config;
       console.log(
-        `  proxy=${cfg.proxyRedacted || '-'}  tz=${cfg.timezoneId || '-'}  locale=${cfg.locale || '-'}  window=${cfg.windowSize || '-'}  downloadDir=${cfg.downloadDir || '-'}  themeColor=${cfg.themeColor || '-'}  notes=${cfg.notes || '-'}`,
+        `  proxy=${cfg.proxyRedacted || '-'}  geo=${cfg.geoMode}  tz=${cfg.timezoneId || '-'}  locale=${cfg.locale || '-'}  window=${cfg.windowSize || '-'}  downloadDir=${cfg.downloadDir || '-'}  themeColor=${cfg.themeColor || '-'}  notes=${cfg.notes || '-'}`,
       );
       if (running) {
         console.log(`Note: profile "${updated.name}" is currently running; restart it (sb -p ${updated.name} stop) for changes to take effect.`);
@@ -787,7 +867,7 @@ async function handleProfileCommand(rest, flags) {
     case 'clone': {
       const [srcName, dstName] = args;
       if (!srcName || !dstName) {
-        throw new Error('Usage: sb profile clone <src> <dst>');
+        throw new Error('Usage: sb profile clone <src> <dst> [--include-secrets] [--include-browser-state]');
       }
       const validSrc = validateProfileName(srcName);
       const validDst = validateProfileName(dstName);
@@ -803,24 +883,39 @@ async function handleProfileCommand(rest, flags) {
       const srcPaths = resolveProfilePaths(validSrc);
       const dstPaths = resolveProfilePaths(validDst);
       const sortedLocks = [srcPaths.lockPath, dstPaths.lockPath].sort();
+      const cloneOpts = {
+        includeSecrets: Boolean(flags.includeSecrets),
+        includeBrowserState: Boolean(flags.includeBrowserState),
+      };
       const cloned = await withProfileLease(sortedLocks[0], () =>
         withProfileLease(sortedLocks[1], async () => {
-          if (await isDaemonAlive(srcPaths.socketPath)) {
-            throw new Error(`Cannot clone running profile "${validSrc}". Stop profile "${validSrc}" first: sb -p ${validSrc} stop`);
+          // Only a browser-state copy needs a quiescent source; a configuration clone is always safe.
+          if (cloneOpts.includeBrowserState && await isDaemonAlive(srcPaths.socketPath)) {
+            throw new Error(`Cannot clone browser state of running profile "${validSrc}". Stop it first: sb -p ${validSrc} stop`);
           }
-          return cloneProfile(validSrc, validDst);
+          return cloneProfile(validSrc, validDst, cloneOpts);
         }),
       );
       const payload = {
         clonedFrom: validSrc,
         name: cloned.name,
+        included: cloned.included,
+        proxyCredentialsStripped: cloned.proxyCredentialsStripped,
         profile: sanitizeProfileSummary(cloned),
       };
       if (flags.json) {
         console.log(JSON.stringify(payload, null, 2));
         return;
       }
-      console.log(`Cloned profile "${validSrc}" -> "${cloned.name}".`);
+      const scope = [
+        'configuration',
+        cloned.included.secrets ? 'vault + passkeys + proxy credentials' : null,
+        cloned.included.browserState ? 'Chrome browser state' : null,
+      ].filter(Boolean).join(', ');
+      console.log(`Cloned profile "${validSrc}" -> "${cloned.name}" (${scope}).`);
+      if (cloned.proxyCredentialsStripped) {
+        console.log(`Note: proxy credentials were not copied; set them with: sb profile update ${cloned.name} --proxy <url>`);
+      }
       return;
     }
 
@@ -842,13 +937,13 @@ async function handleProfileCommand(rest, flags) {
       const paths = resolveProfilePaths(validName);
       let wasRunning = await isDaemonAlive(paths.socketPath);
       if (wasRunning) {
-        await stopDaemonAtSocket(paths.socketPath);
+        await stopDaemonAtSocket(paths.socketPath, { force: true });
       }
 
       const result = await withProfileLease(paths.lockPath, async () => {
         if (await isDaemonAlive(paths.socketPath)) {
           wasRunning = true;
-          await stopDaemonAtSocket(paths.socketPath);
+          await stopDaemonAtSocket(paths.socketPath, { force: true });
         }
         return deleteProfile(validName, { force: Boolean(flags.force) });
       });
@@ -884,14 +979,23 @@ async function stopAllProfileDaemons() {
 
   const stoppedNames = [];
   const results = [];
-  for (const target of targets) {
+  // `stop --all` is the explicit global off switch: it also ends human takeovers.
+  await Promise.all(targets.map(async (target) => {
     if (await isDaemonAlive(target.socketPath)) {
-      const res = await stopDaemonAtSocket(target.socketPath);
+      const res = await stopDaemonAtSocket(target.socketPath, { force: true });
       stoppedNames.push(target.name);
       results.push({ profile: target.name, ...res });
     }
+  }));
+  // 0-RAM invariant: the coordinator (and its virtual displays) exits with the last lease.
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline && await isCoordinatorRunning()) {
+    await new Promise((r) => setTimeout(r, 60));
   }
-  return { stoppedNames, results };
+  const coordinatorStopped = !(await isCoordinatorRunning());
+  stoppedNames.sort();
+  results.sort((a, b) => a.profile.localeCompare(b.profile));
+  return { stoppedNames, results, coordinatorStopped };
 }
 
 function printKernelHelp() {
@@ -1370,6 +1474,9 @@ function parseFlags(rawArgs) {
     else if (opt === '--progress-json') flags.progressJson = true;
     else if (opt === '--foreground') flags.foreground = true;
     else if (opt === '--all') flags.all = true;
+    else if (opt === '--all-running') flags.allRunning = true;
+    else if (opt === '--include-secrets') flags.includeSecrets = true;
+    else if (opt === '--include-browser-state') flags.includeBrowserState = true;
     else if (opt === '--use') flags.use = true;
     else if (opt === '--force' || opt === '-f') flags.force = true;
     else if (opt === '--clear-prefs') { flags.clearPrefs = true; flags.hasPrefs = true; }
@@ -1383,6 +1490,19 @@ function parseFlags(rawArgs) {
       const { value, consumed } = takeValue(opt, inlineVal, i + 1);
       if (consumed) i++;
       flags.profile = value;
+    } else if (opt === '--profiles') {
+      const { value, consumed } = takeValue(opt, inlineVal, i + 1);
+      if (consumed) i++;
+      flags.profiles = value;
+    } else if (opt === '--geo') {
+      const { value, consumed } = takeValue(opt, inlineVal, i + 1);
+      if (consumed) i++;
+      flags.geoMode = value;
+    } else if (opt === '--geolocation') {
+      const { value, consumed } = takeValue(opt, inlineVal, i + 1);
+      if (consumed) i++;
+      flags.geolocation = value;
+      flags.hasGeolocation = true;
     } else if (opt === '--proxy') {
       const { value, consumed } = takeValue(opt, inlineVal, i + 1);
       if (consumed) i++;
@@ -1527,6 +1647,462 @@ function parseFlags(rawArgs) {
   return { positional, flags };
 }
 
+function sleepingStatus(targetProfile) {
+  const { config, paths } = targetProfile;
+  return {
+    profile: targetProfile.name,
+    profileName: targetProfile.name,
+    running: false,
+    browserRunning: false,
+    state: 'sleeping',
+    windowVisible: false,
+    tabsCount: 0,
+    activeTabsCount: 0,
+    suspendedTabsCount: 0,
+    ramBytes: 0,
+    socket: paths.socketPath,
+    geo: storedGeoSnapshot(config, paths.geoStatePath),
+    config: {
+      proxy: config.proxyRedacted,
+      geoMode: config.geoMode,
+      timezoneId: config.timezoneId,
+      locale: config.locale,
+      windowSize: config.windowSize,
+      downloadDir: config.downloadDir,
+      themeColor: config.themeColor,
+      prefs: config.prefs,
+    },
+  };
+}
+
+/** `sb [-p <name>] geo status|sync|grant|revoke` — the only user-facing geo triggers besides launch. */
+async function runGeoCommand(targetProfile, rest, flags) {
+  const action = rest[0] || 'status';
+  const { name, paths, config } = targetProfile;
+  const alive = await isDaemonAlive(paths.socketPath);
+  switch (action) {
+    case 'status': {
+      if (!alive) return { profileName: name, browserRunning: false, geo: storedGeoSnapshot(config, paths.geoStatePath) };
+      const st = await sendRpc(paths.socketPath, 'status', {}, 5000);
+      return { profileName: name, browserRunning: Boolean(st.browserRunning), geo: st.geo };
+    }
+    case 'sync': {
+      if (alive) {
+        return sendRpc(paths.socketPath, 'geo', { action, ...(flags.force ? { force: true } : {}) }, 45000, resolveCallerMeta());
+      }
+      // Sleeping profile: resolve and persist only (the next launch applies it natively).
+      if (config.geoMode === 'off') {
+        throw new GeoError('GEO_DISABLED', `Profile "${name}" has geo mode "off"; run "sb profile update ${name} --geo auto" first.`);
+      }
+      const { state } = await resolveProfileGeo({
+        profileConfig: config,
+        geoStatePath: paths.geoStatePath,
+        bypassCache: true,
+        strict: true,
+      });
+      return {
+        profileName: name,
+        synced: true,
+        applied: false,
+        browserRunning: false,
+        restartRequired: false,
+        geo: toGeoSnapshot(state),
+      };
+    }
+    case 'grant':
+    case 'revoke': {
+      if (!rest[1]) throw new UsageError(`Usage: sb [-p <profile>] geo ${action} <origin>`);
+      const origin = validateGrantOrigin(rest[1]);
+      if (alive) {
+        return sendRpc(paths.socketPath, 'geo', { action, origin, ...(flags.force ? { force: true } : {}) }, 20000, resolveCallerMeta());
+      }
+      const updated = await withProfileLease(paths.lockPath, async () => {
+        const grants = new Set(getProfile(name).config.geoGrants);
+        if (action === 'grant') grants.add(origin);
+        else grants.delete(origin);
+        return updateProfile(name, { geoGrants: [...grants] });
+      });
+      return {
+        profileName: name,
+        [action === 'grant' ? 'granted' : 'revoked']: origin,
+        geoGrants: updated.config.geoGrants,
+        applied: false,
+      };
+    }
+    default:
+      throw new UsageError(`Unknown geo subcommand "${action}". Use: geo status | sync | grant <origin> | revoke <origin>.`);
+  }
+}
+
+/** Translate a browser command line into its daemon RPC. Throws UsageError for unknown commands. */
+function buildRpcRequest(cmd, rest, flags, { profileName = null, batch = false } = {}) {
+  let rpcCmd = cmd;
+  let params = { timeout: flags.timeout };
+  switch (cmd) {
+    case 'start':
+      params = {
+        visible: flags.visible,
+        idleMs: flags.idleMs,
+        ...(flags.maxActiveTabs !== undefined ? { maxActiveTabs: flags.maxActiveTabs } : {}),
+      };
+      break;
+    case 'show':
+      params = {
+        ...(flags.left !== undefined ? { left: flags.left } : {}),
+        ...(flags.top !== undefined ? { top: flags.top } : {}),
+        ...(flags.width !== undefined ? { width: flags.width } : {}),
+        ...(flags.height !== undefined ? { height: flags.height } : {}),
+      };
+      break;
+    case 'hide':
+      params = {};
+      break;
+    case 'open':
+    case 'goto':
+    case 'open-external':
+      params = { url: rest[0], waitUntil: flags.waitUntil, timeout: flags.timeout };
+      break;
+    case 'new-tab':
+      params = { url: rest[0] || 'about:blank', background: !flags.foreground, waitUntil: flags.waitUntil };
+      break;
+    case 'switch':
+    case 'close-tab':
+    case 'pin':
+    case 'unpin':
+      params = { index: rest[0] };
+      break;
+    case 'trim':
+      params = { ...(flags.keep !== undefined ? { keep: flags.keep } : {}) };
+      break;
+    case 'tabs':
+    case 'back':
+    case 'forward':
+    case 'reload':
+    case 'url':
+    case 'title':
+      break;
+    case 'text':
+    case 'html':
+    case 'click':
+      params = { selector: rest[0], timeout: flags.timeout };
+      break;
+    case 'snapshot':
+      params = { maxChars: flags.maxChars };
+      break;
+    case 'fill':
+      params = { selector: rest[0], value: rest.slice(1).join(' '), timeout: flags.timeout };
+      break;
+    case 'type':
+      params = { selector: rest[0], text: rest.slice(1).join(' '), timeout: flags.timeout };
+      break;
+    case 'press':
+      params = { key: rest[0], selector: rest[1], timeout: flags.timeout };
+      break;
+    case 'wait':
+      if (/^\d+$/.test(rest[0] || '')) params = { ms: Number(rest[0]) };
+      else params = { selector: rest[0], timeout: flags.timeout };
+      break;
+    case 'eval':
+      params = { expr: rest.join(' ') };
+      break;
+    case 'screenshot': {
+      let outPath = rest[0];
+      if (batch && outPath) {
+        // Several profiles must never overwrite one file: require a per-profile placeholder.
+        if (!outPath.includes('{profile}')) {
+          throw new UsageError('Batch screenshots need a unique path per profile: use "{profile}" in the file name or omit the path.');
+        }
+        outPath = outPath.replaceAll('{profile}', profileName || 'profile');
+      }
+      params = { path: outPath, cwd: process.cwd(), fullPage: Boolean(flags.fullPage) };
+      break;
+    }
+    case 'cookies':
+      params = { urls: rest };
+      break;
+    case 'login': {
+      if (flags.passStdin && flags.pass !== undefined) {
+        throw new Error('Pass either --pass or --pass-stdin, not both.');
+      }
+      const pass = flags.passStdin ? readPasswordFromStdin() : flags.pass;
+      params = {
+        user: flags.user,
+        pass,
+        totp: flags.totp,
+        totpSecret: flags.totpSecret,
+        save: Boolean(flags.save),
+        useVault: !flags.noVault,
+        usePasskey: !flags.noPasskey,
+        autoShow: !flags.noAutoShow,
+        userSelector: flags.userSel,
+        passSelector: flags.passSel,
+        totpSelector: flags.totpSel,
+        submitSelector: flags.submitSel,
+        timeout: flags.timeout,
+      };
+      break;
+    }
+    case 'passkey':
+      rpcCmd = 'passkey-enroll';
+      params = { rpId: flags.rpId, timeout: flags.timeout };
+      break;
+    default:
+      throw new UsageError(`Unknown command "${cmd}". Run "sb --help" for usage.`);
+  }
+  // --force overrides human-takeover protection for mutating commands (and forces `trim`).
+  if (flags.force) params.force = true;
+  return { rpcCmd, params };
+}
+
+/**
+ * Execute one command against one profile and return its data (never prints).
+ * `profileName === null` targets the active profile (SB_PROFILE_NAME -> active-profile -> default);
+ * an explicitly named profile that does not exist is an error and nothing is ever created for it.
+ */
+async function runProfileCommand(profileName, cmd, rest, flags, { batch = false } = {}) {
+  const targetProfile = profileName ? getProfile(validateProfileName(profileName)) : getProfile();
+  const { paths: profilePaths } = targetProfile;
+
+  if (cmd === 'status') {
+    if (!(await isDaemonAlive(profilePaths.socketPath))) return sleepingStatus(targetProfile);
+    const data = await sendRpc(profilePaths.socketPath, 'status');
+    return { profile: data.profileName || targetProfile.name, ...data };
+  }
+  if (cmd === 'stop') {
+    const res = await stopDaemonAtSocket(profilePaths.socketPath, { force: Boolean(flags.force) });
+    return { profile: targetProfile.name, ...res };
+  }
+  if (cmd === 'geo') return runGeoCommand(targetProfile, rest, flags);
+
+  const { rpcCmd, params } = buildRpcRequest(cmd, rest, flags, { profileName: targetProfile.name, batch });
+  const daemonFlags = [];
+  if (flags.visible) daemonFlags.push('--visible');
+  if (flags.idleMs) daemonFlags.push('--idle-ms', String(flags.idleMs));
+  if (flags.maxActiveTabs) daemonFlags.push('--max-active-tabs', String(flags.maxActiveTabs));
+
+  // Lazy-start the daemon for any valid browser command.
+  await ensureDaemonRunning(profilePaths, daemonFlags);
+  const defaultRpcTimeout = rpcCmd === 'passkey-enroll' ? 110000 : 60000;
+  return sendRpc(
+    profilePaths.socketPath,
+    rpcCmd,
+    params,
+    Math.max(defaultRpcTimeout, (flags.timeout || 0) + 15000),
+    resolveCallerMeta(),
+  );
+}
+
+function parseProfileList(raw, flagName) {
+  const names = String(raw).split(',').map((s) => s.trim());
+  const seen = new Set();
+  for (const name of names) {
+    if (!name) throw new UsageError(`Option "${flagName}" contains an empty profile name.`);
+    try {
+      validateProfileName(name);
+    } catch (err) {
+      throw new UsageError(err.message);
+    }
+    if (seen.has(name)) throw new UsageError(`Option "${flagName}" lists profile "${name}" more than once.`);
+    seen.add(name);
+  }
+  return names;
+}
+
+async function listRunningProfileNames() {
+  const profiles = listProfiles();
+  const alive = await Promise.all(profiles.map((p) => isDaemonAlive(p.paths.socketPath)));
+  return profiles.filter((_, i) => alive[i]).map((p) => p.name);
+}
+
+/** Resolve the target selector: explicit CLI selector -> SB_PROFILE_NAME -> active-profile -> default. */
+async function resolveTargets(flags) {
+  const selectors = [flags.profile !== undefined, flags.profiles !== undefined, Boolean(flags.allRunning)]
+    .filter(Boolean).length;
+  if (selectors > 1) throw new UsageError('Use only one of -p/--profile, --profiles, or --all-running.');
+  if (flags.allRunning) return { batch: true, names: await listRunningProfileNames() };
+  if (flags.profiles !== undefined) return { batch: true, names: parseProfileList(flags.profiles, '--profiles') };
+  if (typeof flags.profile === 'string' && flags.profile.includes(',')) {
+    return { batch: true, names: parseProfileList(flags.profile, '-p') };
+  }
+  return { batch: false, names: [flags.profile ?? null] };
+}
+
+function createLimiter(max) {
+  let active = 0;
+  const waiting = [];
+  const next = () => {
+    if (active >= max || waiting.length === 0) return;
+    active += 1;
+    const { fn, resolve, reject } = waiting.shift();
+    fn().then(resolve, reject).finally(() => {
+      active -= 1;
+      next();
+    });
+  };
+  return (fn) => new Promise((resolve, reject) => {
+    waiting.push({ fn, resolve, reject });
+    next();
+  });
+}
+
+function batchErrorCode(err) {
+  if (err instanceof UsageError) return 'INVALID_USAGE';
+  if (typeof err?.code === 'string' && /^[A-Z_]+$/.test(err.code)) return err.code;
+  const msg = String(err?.message || err);
+  if (/does not exist/i.test(msg)) return 'PROFILE_NOT_FOUND';
+  if (/takeover/i.test(msg)) return 'PROFILE_BUSY';
+  if (/timed out|timeout/i.test(msg)) return 'TIMEOUT';
+  return 'COMMAND_FAILED';
+}
+
+/**
+ * Run one command on several profiles in parallel over their own Unix sockets.
+ * Cold starts (daemon not yet running) and plain RPCs use separate bounded lanes, results keep the
+ * input order, and a failing profile never affects the others.
+ */
+async function runBatch(names, cmd, rest, flags) {
+  if (BATCH_UNSUPPORTED.has(cmd)) {
+    throw new UsageError(`Command "${cmd}" cannot target several profiles; run it with a single -p <profile>.`);
+  }
+  if (!['status', 'stop', 'geo'].includes(cmd)) {
+    buildRpcRequest(cmd, rest, flags, { profileName: 'validate', batch: true }); // reject bad usage before any side effect
+    await ensureKernelInstalled({ noFetch: Boolean(flags.noFetch), silent: true }); // single-flight provisioning
+  }
+  const coldLane = createLimiter(BATCH_COLD_START_LIMIT);
+  const rpcLane = createLimiter(BATCH_RPC_LIMIT);
+
+  const results = await Promise.all(names.map(async (name) => {
+    const started = Date.now();
+    try {
+      let alive = false;
+      try {
+        alive = await isDaemonAlive(resolveProfilePaths(name).socketPath);
+      } catch { /* reported by runProfileCommand below */ }
+      const lane = alive || cmd === 'status' || cmd === 'stop' ? rpcLane : coldLane;
+      const data = await lane(() => runProfileCommand(name, cmd, rest, flags, { batch: true }));
+      return { profile: name, ok: true, durationMs: Date.now() - started, data };
+    } catch (err) {
+      return {
+        profile: name,
+        ok: false,
+        durationMs: Date.now() - started,
+        error: { code: batchErrorCode(err), message: err?.message || String(err) },
+      };
+    }
+  }));
+
+  const succeeded = results.filter((r) => r.ok).length;
+  return {
+    version: 1,
+    command: cmd,
+    ok: succeeded === results.length,
+    summary: { total: results.length, succeeded, failed: results.length - succeeded },
+    results,
+  };
+}
+
+function formatMb(bytes) {
+  return Number.isFinite(bytes) && bytes > 0 ? `${Math.round(bytes / (1024 * 1024))}MB` : '-';
+}
+
+/** `sb ps`: running profiles only, gathered from passive status RPCs and one process snapshot. */
+async function collectPs() {
+  const profiles = listProfiles();
+  const probes = await Promise.all(profiles.map((p) => probeProfileDaemon(p.paths.socketPath)));
+  const live = profiles
+    .map((p, i) => ({ profile: p, st: probes[i].running ? probes[i].status : null }))
+    .filter((entry) => entry.st);
+  const chromePidOf = (st) => (st.browserRunning ? (st.browser?.pid ?? null) : null);
+  const trees = await measureProcessTrees(live.flatMap(({ st }) => [st.pid, chromePidOf(st)]));
+  const none = { processes: 0, rssBytes: 0, footprintBytes: null, memBytes: 0 };
+
+  const rows = live.map(({ profile, st }) => {
+    const chromePid = chromePidOf(st);
+    const chrome = trees.get(chromePid) || none;
+    const daemonTree = trees.get(st.pid) || none; // includes the Chrome child tree
+    const activeReq = Array.isArray(st.activeRequests) ? st.activeRequests[0] : null;
+    return {
+      profile: profile.name,
+      active: profile.active,
+      state: st.state || (st.browserRunning ? 'idle' : 'sleeping'),
+      daemonPid: st.pid ?? null,
+      daemonMemBytes: Math.max(0, daemonTree.memBytes - chrome.memBytes),
+      chromePid,
+      // memBytes = physical footprint (what Activity Monitor shows); rssBytes = summed RSS, which
+      // counts pages shared between Chrome helper processes several times.
+      chromeMemBytes: chrome.memBytes,
+      chromeRssBytes: chrome.rssBytes,
+      chromeProcesses: chrome.processes,
+      tabs: {
+        total: st.tabsCount ?? 0,
+        active: st.activeTabsCount ?? 0,
+        suspended: st.suspendedTabsCount ?? 0,
+      },
+      takeoverActive: Boolean(st.takeoverActive),
+      idleRemainingMs: st.idleRemainingMs ?? null,
+      geo: st.geo || null,
+      caller: activeReq?.caller?.label || st.lastCaller?.label || null,
+      activeCommand: activeReq?.summary || null,
+      url: st.activeUrlSanitized || null,
+      displayId: st.browser?.vdisplay?.displayId ?? null,
+    };
+  });
+
+  const stats = await coordinatorStats();
+  return {
+    version: 1,
+    profiles: rows,
+    totals: {
+      running: rows.length,
+      chromeMemBytes: rows.reduce((sum, r) => sum + r.chromeMemBytes, 0),
+      chromeRssBytes: rows.reduce((sum, r) => sum + r.chromeRssBytes, 0),
+    },
+    // Shared overhead is reported separately so it is never double-counted per profile.
+    coordinator: stats
+      ? {
+          running: true,
+          pid: stats.coordinator.pid,
+          rssBytes: stats.coordinator.rssBytes,
+          displays: stats.displays,
+          budget: stats.budget,
+          governor: stats.governor,
+        }
+      : { running: false, pid: null, rssBytes: 0, displays: [], budget: null, governor: null },
+  };
+}
+
+function printPs(ps) {
+  if (ps.profiles.length === 0) {
+    console.log('No running profiles (0 RAM).');
+    return;
+  }
+  const rows = ps.profiles.map((r) => [
+    `${r.profile}${r.active ? '*' : ''}`,
+    r.daemonPid ?? '-',
+    r.chromePid ?? '-',
+    formatMb(r.chromeMemBytes),
+    formatMb(r.chromeRssBytes),
+    `${r.tabs.active}/${r.tabs.suspended}`,
+    r.state,
+    formatGeoRegion(r.geo),
+    r.geo?.timezoneId || '-',
+    r.geo?.ip || '-',
+    r.caller || '-',
+    r.url || '-',
+  ]);
+  console.log(formatTable(
+    ['PROFILE', 'DAEMON', 'CHROME', 'MEM', 'RSS', 'TABS A/S', 'STATE', 'REGION', 'TIMEZONE', 'EGRESS', 'CALLER', 'URL'],
+    rows,
+  ));
+  const c = ps.coordinator;
+  if (c.running) {
+    const displays = c.displays
+      .map((d) => `${d.poolKey} #${d.displayId ?? '?'} x${d.leases} (${formatMb(d.memBytes)})`)
+      .join(', ');
+    console.log(`\nShared: coordinator pid ${c.pid} ${formatMb(c.rssBytes)} | displays: ${displays || 'none'} | Chrome total ${formatMb(ps.totals.chromeMemBytes)} of ${formatMb(c.budget?.maxBytes)} budget`);
+  }
+}
+
 function printResult(cmd, data, jsonMode) {
   if (jsonMode) {
     console.log(JSON.stringify(data, null, 2));
@@ -1545,6 +2121,15 @@ function printResult(cmd, data, jsonMode) {
       const tags = [t.state === 'suspended' ? 'suspended' : 'active'];
       if (t.pinned) tags.push('pinned');
       console.log(`${t.active ? '*' : ' '} [${t.index}] [${tags.join(',')}] ${t.title || '(untitled)'} — ${t.url}`);
+    }
+    return;
+  }
+  if (cmd === 'geo' && data.geo) {
+    const g = data.geo;
+    const place = [g.city, g.region, g.countryCode].filter(Boolean).join(', ') || '-';
+    console.log(`${data.profileName}: mode=${g.mode} status=${g.status} region=${place} timezone=${g.timezoneId || '-'} egress=${g.ip || '-'} route=${g.routeKind || '-'}`);
+    if (data.restartRequired) {
+      console.log(`Restart required: run "sb -p ${data.profileName} stop" and start it again so every tab and worker uses the new timezone.`);
     }
     return;
   }
@@ -1578,24 +2163,6 @@ async function main() {
     return;
   }
 
-  if (cmd === 'vault') {
-    if (flags.help) {
-      printVaultHelp();
-      return;
-    }
-    await handleVaultCommand(rest, flags);
-    return;
-  }
-
-  if (cmd === 'passkey' && rest[0] !== 'enroll') {
-    if (flags.help) {
-      printPasskeyHelp();
-      return;
-    }
-    await handlePasskeyLocalCommand(rest, flags);
-    return;
-  }
-
   if (cmd === 'doctor') {
     if (flags.fingerprint) {
       if (!flags.noFetch) {
@@ -1619,13 +2186,21 @@ async function main() {
     return;
   }
 
+  if (cmd === 'ps') {
+    const ps = await collectPs();
+    if (flags.json) console.log(JSON.stringify(ps, null, 2));
+    else printPs(ps);
+    return;
+  }
+
   if (cmd === 'stop' && flags.all) {
-    const { stoppedNames, results } = await stopAllProfileDaemons();
+    const { stoppedNames, results, coordinatorStopped } = await stopAllProfileDaemons();
 
     const payload = {
       stoppedAll: true,
       count: stoppedNames.length,
       stopped: stoppedNames,
+      coordinatorStopped,
       results,
     };
     if (flags.json) {
@@ -1638,59 +2213,45 @@ async function main() {
     return;
   }
 
-  const targetProfile = resolveTargetProfile(flags);
-  const { paths: profilePaths } = targetProfile;
+  const targets = await resolveTargets(flags);
+  if (targets.batch) {
+    const report = await runBatch(targets.names, cmd, rest, flags);
+    console.log(JSON.stringify(report, null, 2));
+    process.exit(report.ok ? 0 : 1);
+  }
 
-  if (cmd === 'status') {
-    if (!(await isDaemonAlive(profilePaths.socketPath))) {
-      const stopped = {
-        profile: targetProfile.name,
-        profileName: targetProfile.name,
-        running: false,
-        browserRunning: false,
-        windowVisible: false,
-        tabsCount: 0,
-        activeTabsCount: 0,
-        suspendedTabsCount: 0,
-        ramBytes: 0,
-        socket: profilePaths.socketPath,
-        config: {
-          proxy: targetProfile.config.proxyRedacted,
-          timezoneId: targetProfile.config.timezoneId,
-          locale: targetProfile.config.locale,
-          windowSize: targetProfile.config.windowSize,
-          downloadDir: targetProfile.config.downloadDir,
-          themeColor: targetProfile.config.themeColor,
-          prefs: targetProfile.config.prefs,
-        },
-      };
-      console.log(JSON.stringify(stopped, null, 2));
+  // ----- single-profile commands -----
+  if (cmd === 'vault') {
+    if (flags.help) {
+      printVaultHelp();
       return;
     }
-    const data = await sendRpc(profilePaths.socketPath, 'status');
-    printResult(cmd, { profile: data.profileName || targetProfile.name, ...data }, Boolean(flags.json));
+    await handleVaultCommand(rest, flags);
     return;
   }
 
-  if (cmd === 'stop') {
-    const res = await stopDaemonAtSocket(profilePaths.socketPath);
-    printResult(cmd, { profile: targetProfile.name, ...res }, Boolean(flags.json));
+  if (cmd === 'passkey' && rest[0] !== 'enroll') {
+    if (flags.help) {
+      printPasskeyHelp();
+      return;
+    }
+    await handlePasskeyLocalCommand(rest, flags);
     return;
   }
-
-  const daemonFlags = [];
-  if (flags.visible) daemonFlags.push('--visible');
-  if (flags.idleMs) daemonFlags.push('--idle-ms', String(flags.idleMs));
-  if (flags.maxActiveTabs) daemonFlags.push('--max-active-tabs', String(flags.maxActiveTabs));
 
   if (cmd === 'watch' || cmd === 'view') {
     if (flags.proto && flags.proto !== 'ansi' && flags.proto !== 'kitty') {
       throw new Error(`Invalid --proto "${flags.proto}": expected "ansi" or "kitty".`);
     }
+    const targetProfile = resolveTargetProfile(flags);
+    const daemonFlags = [];
+    if (flags.visible) daemonFlags.push('--visible');
+    if (flags.idleMs) daemonFlags.push('--idle-ms', String(flags.idleMs));
+    if (flags.maxActiveTabs) daemonFlags.push('--max-active-tabs', String(flags.maxActiveTabs));
     // Ensure lightweight daemon is running in standby without waking Chrome if sleeping.
-    await ensureDaemonRunning(profilePaths, daemonFlags);
+    await ensureDaemonRunning(targetProfile.paths, daemonFlags);
     await runWatch({
-      socketPath: profilePaths.socketPath,
+      socketPath: targetProfile.paths.socketPath,
       profileName: targetProfile.name,
       proto: flags.proto,
       maxFps: flags.fps,
@@ -1698,148 +2259,29 @@ async function main() {
     return;
   }
 
-  let rpcCmd = cmd;
-  let params = { timeout: flags.timeout };
-  switch (cmd) {
-    case 'start':
-      params = {
-        visible: flags.visible,
-        idleMs: flags.idleMs,
-        ...(flags.maxActiveTabs !== undefined ? { maxActiveTabs: flags.maxActiveTabs } : {}),
-      };
-      break;
-    case 'show':
-      params = {
-        ...(flags.left !== undefined ? { left: flags.left } : {}),
-        ...(flags.top !== undefined ? { top: flags.top } : {}),
-        ...(flags.width !== undefined ? { width: flags.width } : {}),
-        ...(flags.height !== undefined ? { height: flags.height } : {}),
-      };
-      break;
-    case 'hide':
-      params = {};
-      break;
-    case 'open':
-    case 'goto':
-      params = { url: rest[0], waitUntil: flags.waitUntil, timeout: flags.timeout };
-      break;
-    case 'open-external':
-      params = { url: rest[0], waitUntil: flags.waitUntil, timeout: flags.timeout };
-      break;
-    case 'new-tab':
-      params = { url: rest[0] || 'about:blank', background: !flags.foreground, waitUntil: flags.waitUntil };
-      break;
-    case 'switch':
-      params = { index: rest[0] };
-      break;
-    case 'close-tab':
-      params = { index: rest[0] };
-      break;
-    case 'pin':
-    case 'unpin':
-      params = { index: rest[0] };
-      break;
-    case 'trim':
-      params = {
-        ...(flags.keep !== undefined ? { keep: flags.keep } : {}),
-        force: Boolean(flags.force),
-      };
-      break;
-    case 'tabs':
-    case 'back':
-    case 'forward':
-    case 'reload':
-    case 'url':
-    case 'title':
-      break;
-    case 'text':
-    case 'html':
-      params = { selector: rest[0], timeout: flags.timeout };
-      break;
-    case 'snapshot':
-      params = { maxChars: flags.maxChars };
-      break;
-    case 'click':
-      params = { selector: rest[0], timeout: flags.timeout };
-      break;
-    case 'fill':
-      params = { selector: rest[0], value: rest.slice(1).join(' '), timeout: flags.timeout };
-      break;
-    case 'type':
-      params = { selector: rest[0], text: rest.slice(1).join(' '), timeout: flags.timeout };
-      break;
-    case 'press':
-      params = { key: rest[0], selector: rest[1], timeout: flags.timeout };
-      break;
-    case 'wait':
-      if (/^\d+$/.test(rest[0] || '')) params = { ms: Number(rest[0]) };
-      else params = { selector: rest[0], timeout: flags.timeout };
-      break;
-    case 'eval':
-      params = { expr: rest.join(' ') };
-      break;
-    case 'screenshot':
-      params = { path: rest[0], cwd: process.cwd(), fullPage: Boolean(flags.fullPage) };
-      break;
-    case 'cookies':
-      params = { urls: rest };
-      break;
-    case 'login': {
-      if (flags.passStdin && flags.pass !== undefined) {
-        throw new Error('Pass either --pass or --pass-stdin, not both.');
-      }
-      const pass = flags.passStdin ? readPasswordFromStdin() : flags.pass;
-      params = {
-        user: flags.user,
-        pass,
-        totp: flags.totp,
-        totpSecret: flags.totpSecret,
-        save: Boolean(flags.save),
-        useVault: !flags.noVault,
-        usePasskey: !flags.noPasskey,
-        autoShow: !flags.noAutoShow,
-        userSelector: flags.userSel,
-        passSelector: flags.passSel,
-        totpSelector: flags.totpSel,
-        submitSelector: flags.submitSel,
-        timeout: flags.timeout,
-      };
-      break;
-    }
-    case 'passkey': {
-      if (flags.help) {
-        printPasskeyHelp();
-        return;
-      }
-      rpcCmd = 'passkey-enroll';
-      params = { rpId: flags.rpId, timeout: flags.timeout };
-      break;
-    }
-    default:
-      throw new Error(`Unknown command "${cmd}". Run "sb --help" for usage.`);
+  if (cmd === 'passkey' && flags.help) {
+    printPasskeyHelp();
+    return;
   }
 
-  // Ensure pinned Chrome kernel is installed & verified before starting daemon or launching Chrome.
-  await ensureKernelInstalled({
-    noFetch: Boolean(flags.noFetch),
-    silent: Boolean(flags.json),
-  });
+  if (!['status', 'stop', 'geo'].includes(cmd)) {
+    buildRpcRequest(cmd, rest, { ...flags, passStdin: false }, {}); // validate the command before any side effect
+    // Ensure pinned Chrome kernel is installed & verified before starting daemon or launching Chrome.
+    await ensureKernelInstalled({
+      noFetch: Boolean(flags.noFetch),
+      silent: Boolean(flags.json),
+    });
+  }
 
-  // Lazy-start daemon for any valid browser command.
-  await ensureDaemonRunning(profilePaths, daemonFlags);
-
-  const defaultRpcTimeout = rpcCmd === 'passkey-enroll' ? 110000 : 60000;
-  const data = await sendRpc(
-    profilePaths.socketPath,
-    rpcCmd,
-    params,
-    Math.max(defaultRpcTimeout, (flags.timeout || 0) + 15000),
-    resolveCallerMeta(),
-  );
-  printResult(rpcCmd, data, Boolean(flags.json));
+  const data = await runProfileCommand(targets.names[0], cmd, rest, flags);
+  if (cmd === 'status' && data.running === false) {
+    console.log(JSON.stringify(data, null, 2));
+    return;
+  }
+  printResult(cmd === 'passkey' ? 'passkey-enroll' : cmd, data, Boolean(flags.json));
 }
 
 main().catch((err) => {
   console.error(`Error: ${err?.message || err}`);
-  process.exit(1);
+  process.exit(err instanceof UsageError ? 2 : 1);
 });

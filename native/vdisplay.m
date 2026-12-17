@@ -4,7 +4,10 @@
 //   clang -fobjc-arc -O2 -Wall -framework Foundation -framework CoreGraphics -framework AppKit native/vdisplay.m -o runtime/bin/vdisplay
 //
 // Prints a single JSON line with display geometry to stdout once ready:
-//   {"ok":true,"displayId":2,"x":1470,"y":0,"width":1440,"height":900,"scale":2,"serial":1}
+//   {"ok":true,"displayId":2,"x":1470,"y":0,"width":1440,"height":900,"scale":2,"serial":1,
+//    "hiDPI":true,"wideGamut":true,"colorSpace":"Display P3"}
+// `hiDPI` / `wideGamut` are verified against the live WindowServer mode and color space, so the
+// owner (src/coordinator.mjs) can detect a degraded display (e.g. display-controller exhaustion).
 // Keeps the virtual display alive until SIGTERM/SIGINT or stdin EOF, then destroys it cleanly.
 //
 // One-shot utility flags:
@@ -61,6 +64,34 @@
 
 static id gDisplay = nil;
 static volatile sig_atomic_t gRunning = 1;
+static CGDirectDisplayID gDisplayId = 0;
+static CGRect gLastBounds;
+// Process-lifetime strong references: as locals, ARC may release these sources right after
+// dispatch_resume(), silently disabling SIGTERM handling and stdin-EOF teardown a few seconds in.
+static dispatch_source_t gSigTermSource = nil;
+static dispatch_source_t gSigIntSource = nil;
+static dispatch_source_t gStdinSource = nil;
+
+// macOS re-arranges displays whenever one is added, removed, or resized. Report the new origin so
+// lease holders never park windows at stale coordinates.
+static void emitGeometryIfChanged(void) {
+    if (gDisplayId == 0) return;
+    CGRect b = CGDisplayBounds(gDisplayId);
+    if (b.size.width <= 0 || b.size.height <= 0 || CGRectEqualToRect(b, gLastBounds)) return;
+    gLastBounds = b;
+    printf("{\"event\":\"geometry\",\"displayId\":%u,\"x\":%.0f,\"y\":%.0f,\"width\":%.0f,\"height\":%.0f}\n",
+           (unsigned int)gDisplayId, b.origin.x, b.origin.y, b.size.width, b.size.height);
+    fflush(stdout);
+}
+
+static void displayReconfigured(CGDirectDisplayID display, CGDisplayChangeSummaryFlags flags, void *userInfo) {
+    (void)display;
+    (void)userInfo;
+    if (flags & kCGDisplayBeginConfigurationFlag) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        emitGeometryIfChanged();
+    });
+}
 
 static void requestExit(int code) {
     gRunning = 0;
@@ -263,8 +294,30 @@ int main(int argc, const char *argv[]) {
             CGDisplayModeRelease(activeMode);
         }
 
+        // Verify the live mode really is HiDPI and the WindowServer color space is wide-gamut (P3).
+        BOOL hiDPIVerified = (scale > 1)
+            ? (actualScale >= 2 && actualPixelWidth >= (unsigned int)actualWidth * 2)
+            : YES;
+        BOOL wideGamut = NO;
+        NSString *colorSpaceName = @"unknown";
+        CGColorSpaceRef displaySpace = CGDisplayCopyColorSpace(display.displayID);
+        if (displaySpace) {
+            wideGamut = CGColorSpaceIsWideGamutRGB(displaySpace) ? YES : NO;
+            CFStringRef csName = CGColorSpaceCopyName(displaySpace);
+            if (csName) {
+                colorSpaceName = [(__bridge NSString *)csName copy];
+                CFRelease(csName);
+            } else {
+                colorSpaceName = wideGamut ? @"Display P3" : @"sRGB";
+            }
+            CGColorSpaceRelease(displaySpace);
+        }
+        NSData *csJson = [NSJSONSerialization dataWithJSONObject:@[ colorSpaceName ] options:0 error:nil];
+        NSString *csArray = csJson ? [[NSString alloc] initWithData:csJson encoding:NSUTF8StringEncoding] : @"[\"unknown\"]";
+        NSString *csQuoted = [csArray substringWithRange:NSMakeRange(1, csArray.length - 2)];
+
         printf(
-            "{\"ok\":true,\"displayId\":%u,\"x\":%.0f,\"y\":%.0f,\"width\":%.0f,\"height\":%.0f,\"pixelWidth\":%u,\"pixelHeight\":%u,\"scale\":%u,\"refreshRate\":%.2f,\"serial\":%u}\n",
+            "{\"ok\":true,\"displayId\":%u,\"x\":%.0f,\"y\":%.0f,\"width\":%.0f,\"height\":%.0f,\"pixelWidth\":%u,\"pixelHeight\":%u,\"scale\":%u,\"refreshRate\":%.2f,\"serial\":%u,\"hiDPI\":%s,\"wideGamut\":%s,\"colorSpace\":%s}\n",
             (unsigned int)display.displayID,
             bounds.origin.x,
             bounds.origin.y,
@@ -274,42 +327,47 @@ int main(int argc, const char *argv[]) {
             actualPixelHeight,
             actualScale,
             actualRefresh,
-            serialNum
+            serialNum,
+            hiDPIVerified ? "true" : "false",
+            wideGamut ? "true" : "false",
+            csQuoted.UTF8String
         );
         fflush(stdout);
+
+        gDisplayId = display.displayID;
+        gLastBounds = bounds;
+        signal(SIGPIPE, SIG_IGN);
+        CGDisplayRegisterReconfigurationCallback(displayReconfigured, NULL);
 
         // Handle SIGTERM / SIGINT cleanly via GCD signal sources.
         signal(SIGTERM, SIG_IGN);
         signal(SIGINT, SIG_IGN);
-        dispatch_source_t sigTerm = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_main_queue());
-        dispatch_source_set_event_handler(sigTerm, ^{ requestExit(0); });
-        dispatch_resume(sigTerm);
+        gSigTermSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_main_queue());
+        dispatch_source_set_event_handler(gSigTermSource, ^{ requestExit(0); });
+        dispatch_resume(gSigTermSource);
 
-        dispatch_source_t sigInt = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGINT, 0, dispatch_get_main_queue());
-        dispatch_source_set_event_handler(sigInt, ^{ requestExit(0); });
-        dispatch_resume(sigInt);
+        gSigIntSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGINT, 0, dispatch_get_main_queue());
+        dispatch_source_set_event_handler(gSigIntSource, ^{ requestExit(0); });
+        dispatch_resume(gSigIntSource);
 
-        // If stdin is a pipe (spawned by daemon), exit automatically when parent dies / closes stdin.
-        dispatch_source_t stdinSource = nil;
+        // If stdin is a pipe (spawned by the coordinator), exit automatically when the owner dies
+        // or closes stdin. This is the only teardown path for a shared display.
         if (holdStdin && !isatty(STDIN_FILENO)) {
-            stdinSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, STDIN_FILENO, 0, dispatch_get_main_queue());
-            dispatch_source_set_event_handler(stdinSource, ^{
+            gStdinSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, STDIN_FILENO, 0, dispatch_get_main_queue());
+            dispatch_source_set_event_handler(gStdinSource, ^{
                 char buf[64];
                 ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
                 if (n <= 0) {
                     requestExit(0);
                 }
             });
-            dispatch_resume(stdinSource);
+            dispatch_resume(gStdinSource);
         }
 
         while (gRunning) {
             CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.0, false);
         }
 
-        (void)stdinSource;
-        (void)sigTerm;
-        (void)sigInt;
         gDisplay = nil;
     }
     return 0;

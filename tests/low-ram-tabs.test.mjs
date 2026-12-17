@@ -169,6 +169,8 @@ test('2-tier low-RAM tabs cap 10 pages, restore scroll/session/drafts, protect d
     fs.rmSync(tmpSock, { recursive: true, force: true });
   });
 
+  await runSb(['profile', 'update', 'default', '--geo', 'off', '--json'], env); // no GeoIP lookups in this suite
+
   // 1. Verify standby watch boots daemon with --max-old-space-size=96 and 0 Chrome/tab load
   const watchChild = spawn(process.execPath, [CLI_PATH, 'watch'], {
     cwd: PKG_ROOT,
@@ -274,7 +276,7 @@ test('2-tier low-RAM tabs cap 10 pages, restore scroll/session/drafts, protect d
   await runSb(['stop', '--all', '--json'], env);
 
   // 5. Idle sleep session save (0600, excluding passwords) & wake restore on isolated profile
-  await runSb(['profile', 'create', 'idlecheck', '--json'], env);
+  await runSb(['profile', 'create', 'idlecheck', '--geo', 'off', '--json'], env);
   await runSb(['-p', 'idlecheck', 'start', '--idle-ms', '2500', '--json'], env);
   await runSb(['-p', 'idlecheck', 'open', `${srv.baseUrl}/page/0`, '--json'], env);
   await runSb(['-p', 'idlecheck', 'new-tab', `${srv.baseUrl}/page/1`, '--json'], env);
@@ -284,6 +286,10 @@ test('2-tier low-RAM tabs cap 10 pages, restore scroll/session/drafts, protect d
   const stBeforeIdle = JSON.parse(await runSb(['-p', 'idlecheck', 'status', '--json'], env));
   const idleDaemonPid = stBeforeIdle.pid;
   const idleChromePid = stBeforeIdle.browser.pid;
+  const idleVdisplayPid = stBeforeIdle.browser.vdisplay.pid;
+  const psBeforeIdle = JSON.parse(await runSb(['ps', '--json'], env));
+  assert.equal(psBeforeIdle.coordinator.running, true);
+  const idleCoordinatorPid = psBeforeIdle.coordinator.pid;
 
   // Wait up to 25s (parallel suite headroom) for 2.5s idle timeout to save session-tabs.json and exit to 0 RAM
   const sessionFile = path.join(tmpHome, 'profiles', 'idlecheck', 'session-tabs.json');
@@ -302,6 +308,27 @@ test('2-tier low-RAM tabs cap 10 pages, restore scroll/session/drafts, protect d
     `Expected idlecheck daemon + Chrome to auto-sleep within 25s (daemonAlive=${inspectProcess(idleDaemonPid).alive}, chromeAlive=${inspectProcess(idleChromePid).alive}, sessionExists=${fs.existsSync(sessionFile)}, idleTimeoutMs=${stBeforeIdle.idleTimeoutMs})`,
   );
   assert.ok(fs.existsSync(sessionFile), 'Expected session-tabs.json to be written on idle sleep');
+
+  // 0-RAM idle invariant: once the only profile sleeps, the coordinator, its virtual display
+  // helper and the engine-guard watchdog are gone too.
+  const zeroDeadline = Date.now() + 5000;
+  const leftovers = () => {
+    const guardLines = execFileSync('ps', ['-ax', '-o', 'command='], { encoding: 'utf8' })
+      .split('\n')
+      .filter((line) => line.includes('engine-guard') && line.includes(`--daemon-pid ${idleDaemonPid}`));
+    return {
+      coordinator: inspectProcess(idleCoordinatorPid).alive,
+      vdisplay: inspectProcess(idleVdisplayPid).alive,
+      engineGuard: guardLines.length,
+    };
+  };
+  let left = leftovers();
+  while (Date.now() < zeroDeadline && (left.coordinator || left.vdisplay || left.engineGuard)) {
+    await new Promise((r) => setTimeout(r, 150));
+    left = leftovers();
+  }
+  assert.deepEqual(left, { coordinator: false, vdisplay: false, engineGuard: 0 });
+  assert.equal(JSON.parse(await runSb(['ps', '--json'], env)).coordinator.running, false);
   assert.equal(fs.statSync(sessionFile).mode & 0o777, 0o600);
   const rawSession = fs.readFileSync(sessionFile, 'utf8');
   for (const secret of ['UltraSecretPw!99', '654321', '4111222233334444']) {

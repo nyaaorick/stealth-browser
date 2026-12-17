@@ -5,6 +5,8 @@ struct MonitorView: View {
     @ObservedObject var capture: DisplayCaptureManager
     let isFloatingHost: Bool
     let onTogglePin: () -> Void
+    @ViewState private var editor: ProfileEditorSheet.Mode?
+    @ViewState private var deletion: String?
 
     private var isActiveHost: Bool {
         store.isPinnedWindow == isFloatingHost
@@ -47,7 +49,10 @@ struct MonitorView: View {
             previewViewport
             actionBar
             if let err = store.lastError, !err.isEmpty {
-                errorBanner(err)
+                banner(err, isError: true)
+            }
+            if let notice = store.lastNotice {
+                banner(notice, isError: false)
             }
             activitySection
         }
@@ -64,6 +69,19 @@ struct MonitorView: View {
         .onChange(of: profile?.takeoverActive) { _ in syncCapture() }
         .onChange(of: profile?.browserRunning) { _ in syncCapture() }
         .onAppear { syncCapture() }
+        .sheet(item: $editor) { mode in
+            ProfileEditorSheet(store: store, mode: mode)
+        }
+        .alert(deletion == "default" ? "Reset “default”?" : "Delete “\(deletion ?? "")”?",
+               isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } }),
+               presenting: deletion) { name in
+            Button(name == "default" ? "Reset" : "Delete", role: .destructive) { store.deleteProfile(name) }
+            Button("Cancel", role: .cancel) {}
+        } message: { name in
+            Text(name == "default"
+                 ? "This will stop the profile automatically and reset its data. This cannot be undone."
+                 : "This will stop the profile automatically and delete its data. This cannot be undone.")
+        }
     }
 
     private var headerBar: some View {
@@ -78,12 +96,22 @@ struct MonitorView: View {
                                 Circle()
                                     .fill(dotColor(for: p))
                                     .frame(width: 7, height: 7)
-                                Text(p.name)
-                                    .font(.system(size: 12, weight: p.name == store.selectedProfile ? .semibold : .regular))
-                                if p.isActiveDefault {
-                                    Text("★")
-                                        .font(.system(size: 9))
-                                        .foregroundColor(.secondary)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    HStack(spacing: 4) {
+                                        Text(p.name)
+                                            .font(.system(size: 12, weight: p.name == store.selectedProfile ? .semibold : .regular))
+                                        if p.isActiveDefault {
+                                            Text("★").font(.system(size: 9)).foregroundColor(.secondary)
+                                        }
+                                    }
+                                    if let summary = p.geo?.summaryText {
+                                        Text(summary)
+                                            .font(.system(size: 10))
+                                            .foregroundColor(.secondary)
+                                            .opacity(p.geoIsCached ? 0.65 : 1)
+                                            .lineLimit(1)
+                                            .help(p.geoIsCached ? "Last known location: \(summary)" : summary)
+                                    }
                                 }
                             }
                             .padding(.horizontal, 9)
@@ -98,11 +126,26 @@ struct MonitorView: View {
                             )
                         }
                         .buttonStyle(.plain)
+                        .contextMenu { profileActions(p) }
                     }
                 }
             }
+            .fixedSize(horizontal: false, vertical: true)
 
-            Spacer(minLength: 4)
+            Button { editor = .create } label: {
+                Image(systemName: "plus")
+            }
+            .disabled(store.busyAction != nil)
+            .help("Create Profile")
+
+            if let profile {
+                Menu { profileActions(profile) } label: {
+                    Image(systemName: "ellipsis")
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("Actions for \(profile.name)")
+            }
 
             Button(action: onTogglePin) {
                 Image(systemName: store.isPinnedWindow ? "pin.slash.fill" : "pin")
@@ -151,6 +194,10 @@ struct MonitorView: View {
             .menuStyle(.borderlessButton)
             .fixedSize()
         }
+    }
+
+    private func profileActions(_ profile: ProfileLiveState) -> some View {
+        ProfileActions(store: store, profile: profile, editor: $editor, deletion: $deletion)
     }
 
     private var kernelStatusBar: some View {
@@ -447,24 +494,27 @@ struct MonitorView: View {
         }
     }
 
-    private func errorBanner(_ message: String) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: "exclamationmark.circle.fill")
-                .foregroundColor(.red)
+    private func banner(_ message: String, isError: Bool) -> some View {
+        let color: Color = isError ? .red : .secondary
+        return HStack(spacing: 6) {
+            Image(systemName: isError ? "exclamationmark.circle.fill" : "info.circle")
+                .foregroundColor(color)
                 .font(.system(size: 11))
             Text(message)
                 .font(.system(size: 11))
-                .foregroundColor(.red)
+                .foregroundColor(color)
                 .lineLimit(2)
             Spacer()
-            Button("Dismiss") { store.lastError = nil }
+            Button("Dismiss") {
+                if isError { store.lastError = nil } else { store.lastNotice = nil }
+            }
                 .font(.system(size: 10))
                 .buttonStyle(.plain)
                 .foregroundColor(.secondary)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
-        .background(Color.red.opacity(0.1))
+        .background(color.opacity(0.1))
         .cornerRadius(6)
     }
 
@@ -541,7 +591,7 @@ struct MonitorView: View {
     private func syncCapture() {
         guard isActiveHost else { return }
         let p = profile
-        let pid: pid_t? = p?.browserPid.flatMap { $0 > 0 ? pid_t($0) : nil }
+        let pid: pid_t? = p?.browserPid.flatMap { $0 > 0 ? pid_t(exactly: $0) : nil }
         capture.updateTarget(
             displayId: p?.vdisplay?.displayId,
             browserPid: pid,
@@ -554,7 +604,7 @@ struct MonitorView: View {
 
     private func dotColor(for p: ProfileLiveState) -> Color {
         if p.takeoverActive { return .orange }
-        if !p.activeRequests.isEmpty { return .cyan }
+        if p.mode == "working" || !p.activeRequests.isEmpty { return .cyan }
         if p.browserRunning { return .green }
         return .gray
     }

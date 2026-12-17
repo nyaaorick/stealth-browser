@@ -5,9 +5,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { STATE_ROOT, ensureSecureDir } from './runtime.mjs';
-
-export const PASSKEYS_FILE = path.join(STATE_ROOT, 'passkeys.json');
+import { ensureSecureDir } from './runtime.mjs';
 
 const PASSKEYS_VERSION = 1;
 const ENROLL_POLL_INTERVAL_MS = 150;
@@ -68,7 +66,7 @@ function isHostMatchForRpId(credRpId, normHost) {
 
 function resolvePasskeysPath(passkeysPath) {
   if (typeof passkeysPath !== 'string' || !passkeysPath.trim() || passkeysPath.includes('\0')) {
-    throw new TypeError('passkeysPath must be a valid non-empty file path string.');
+    throw new TypeError('Missing passkeysPath: pass the profile-scoped passkeysPath from resolveProfilePaths(name).');
   }
   return path.resolve(passkeysPath);
 }
@@ -243,7 +241,7 @@ async function cleanupVirtualAuthenticator(cdp, authenticatorId, webAuthnEnabled
  * Load the persisted software passkeys store from disk.
  * Rejects symlinks, returns an empty v1 store when missing, and backs up corrupt JSON before throwing.
  */
-export function loadPasskeys(passkeysPath = PASSKEYS_FILE) {
+export function loadPasskeys(passkeysPath) {
   const resolved = resolvePasskeysPath(passkeysPath);
   const st = assertRegularFileIfExists(resolved);
   if (!st) {
@@ -301,7 +299,7 @@ export function redactPasskey(record) {
 /**
  * List persisted passkeys (always redacted), optionally filtered by exact or dot-boundary suffix `rpId`.
  */
-export function listPasskeys({ rpId, passkeysPath = PASSKEYS_FILE } = {}) {
+export function listPasskeys({ rpId, passkeysPath } = {}) {
   const store = loadPasskeys(passkeysPath);
   if (rpId === undefined || rpId === null || (typeof rpId === 'string' && !rpId.trim())) {
     return store.credentials.map(redactPasskey);
@@ -324,7 +322,7 @@ export function listPasskeys({ rpId, passkeysPath = PASSKEYS_FILE } = {}) {
  * Find stored passkeys valid for `hostname` per WebAuthn RP ID matching rules.
  * Sorted exact match first, then longest `rpId`, then most recently updated/used.
  */
-export function findPasskeysForHost(hostname, { passkeysPath = PASSKEYS_FILE, includeSecret = false } = {}) {
+export function findPasskeysForHost(hostname, { passkeysPath, includeSecret = false } = {}) {
   if (hostname === undefined || hostname === null) return [];
   if (typeof hostname !== 'string') {
     throw new TypeError('hostname must be a string.');
@@ -344,7 +342,7 @@ export function findPasskeysForHost(hostname, { passkeysPath = PASSKEYS_FILE, in
 /**
  * Remove stored passkey entries matching `id`, `credentialId`, or normalized `rpId`.
  */
-export function removePasskey(idOrRpId, { passkeysPath = PASSKEYS_FILE } = {}) {
+export function removePasskey(idOrRpId, { passkeysPath } = {}) {
   if (typeof idOrRpId !== 'string' || !idOrRpId.trim()) {
     throw new TypeError('idOrRpId must be a non-empty string.');
   }
@@ -384,7 +382,7 @@ export function removePasskey(idOrRpId, { passkeysPath = PASSKEYS_FILE } = {}) {
  */
 export async function enrollSoftwarePasskey(
   page,
-  { rpId, timeoutMs = DEFAULT_ENROLL_TIMEOUT_MS, passkeysPath = PASSKEYS_FILE } = {},
+  { rpId, timeoutMs = DEFAULT_ENROLL_TIMEOUT_MS, passkeysPath } = {},
 ) {
   if (!page || typeof page.context !== 'function' || typeof page.url !== 'function') {
     throw new TypeError('page must be a valid Playwright/Patchright Page.');
@@ -569,7 +567,7 @@ export async function withSoftwarePasskey(
   page,
   hostnameOrRpId,
   fn,
-  { passkeysPath = PASSKEYS_FILE } = {},
+  { passkeysPath } = {},
 ) {
   if (!page || typeof page.context !== 'function') {
     throw new TypeError('page must be a valid Playwright/Patchright Page.');

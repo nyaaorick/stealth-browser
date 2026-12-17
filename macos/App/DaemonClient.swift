@@ -469,6 +469,7 @@ final class AppStore: ObservableObject {
     @Published var screenRecordingGranted: Bool = CGPreflightScreenCaptureAccess()
     @Published var showActivity: Bool = true
     @Published var lastError: String?
+    @Published var lastNotice: String?
     @Published var busyAction: String?
     @Published var kernelStatus: KernelStatusSnapshot = AppPaths.inspectKernelStatus()
     @Published var kernelProgress: KernelDownloadProgress?
@@ -558,6 +559,10 @@ final class AppStore: ObservableObject {
                 item.browserGeneration = nil
                 item.activeRequests = []
             }
+            if !item.running {
+                item.geo = AppPaths.cachedGeo(for: name)
+                item.geoIsCached = true
+            }
             nextList.append(item)
         }
 
@@ -568,7 +573,7 @@ final class AppStore: ObservableObject {
 
         profiles = nextList
         if !profiles.contains(where: { $0.name == selectedProfile }) {
-            selectedProfile = discovered.active
+            selectedProfile = busyAction == "delete" ? "default" : discovered.active
         }
 
         let cliStatus = CliInstaller.inspect()
@@ -617,6 +622,8 @@ final class AppStore: ObservableObject {
     private func markDisconnected(profileName: String) {
         mutateProfile(profileName) { p in
             p.running = false
+            p.geo = AppPaths.cachedGeo(for: profileName)
+            p.geoIsCached = true
             p.browserRunning = false
             p.windowVisible = false
             p.takeoverActive = false
@@ -670,22 +677,21 @@ final class AppStore: ObservableObject {
     private func applySnapshot(_ snap: [String: Any], for name: String) {
         let identity = extractBrowserIdentity(from: snap)
         mutateProfile(name) { p in
+            p.geo = GeoInfo(dict: snap["geo"] as? [String: Any])
+            p.geoIsCached = false
             p.running = (snap["running"] as? Bool) ?? true
-            p.browserRunning = (snap["browserRunning"] as? Bool) ?? false
+            let state = snap["state"] as? String
+            p.browserRunning = (snap["browserRunning"] as? Bool) ?? (state != nil && state != "sleeping")
             p.windowVisible = (snap["windowVisible"] as? Bool) ?? false
-            p.takeoverActive = (snap["takeoverActive"] as? Bool) ?? false
+            p.takeoverActive = (snap["takeoverActive"] as? Bool) ?? (state == "takeover")
             p.tabsCount = parseInt(snap["tabsCount"]) ?? 0
             p.activeUrl = snap["activeUrl"] as? String
-            if let browser = snap["browser"] as? [String: Any] {
-                p.mode = (browser["mode"] as? String) ?? (p.browserRunning ? "running" : "sleeping")
-                p.vdisplay = VirtualDisplayInfo(dict: (browser["vdisplay"] as? [String: Any]) ?? (snap["vdisplay"] as? [String: Any]))
-            } else {
-                p.mode = "sleeping"
-                p.vdisplay = VirtualDisplayInfo(dict: snap["vdisplay"] as? [String: Any])
-            }
+            let browser = snap["browser"] as? [String: Any]
+            p.mode = state ?? (p.browserRunning ? "idle" : "sleeping")
+            p.vdisplay = VirtualDisplayInfo(dict: (browser?["vdisplay"] as? [String: Any]) ?? (snap["vdisplay"] as? [String: Any]))
             if p.browserRunning {
                 p.browserPid = identity.pid
-                p.browserExe = identity.exe ?? p.browserExe
+                p.browserExe = identity.exe
                 p.browserGeneration = identity.generation
             } else {
                 p.browserPid = nil
@@ -706,6 +712,11 @@ final class AppStore: ObservableObject {
 
     private func applyEvent(type: String, payload: [String: Any], for name: String) {
         switch type {
+        case "geo.changed":
+            mutateProfile(name) { p in
+                p.geo = GeoInfo(dict: payload["geo"] as? [String: Any])
+                p.geoIsCached = false
+            }
         case "activity.start":
             guard let req = ActiveRequestInfo(dict: payload) else { return }
             mutateProfile(name) { p in
@@ -732,6 +743,7 @@ final class AppStore: ObservableObject {
                 if let reqId {
                     p.activeRequests.removeAll(where: { $0.id == reqId })
                 }
+                if p.activeRequests.isEmpty && p.mode == "working" { p.mode = "idle" }
                 if let entry {
                     p.recentActivity.insert(entry, at: 0)
                     if p.recentActivity.count > 30 {
@@ -758,8 +770,8 @@ final class AppStore: ObservableObject {
                     p.browserGeneration = nil
                     p.takeoverActive = false
                 } else {
-                    p.mode = vis ? "virtual-display (visible)" : "virtual-display"
-                    if let pid = identity.pid { p.browserPid = pid }
+                    p.mode = p.activeRequests.isEmpty ? "idle" : "working"
+                    p.browserPid = identity.pid
                     if let exe = identity.exe { p.browserExe = exe }
                     if let gen = identity.generation { p.browserGeneration = gen }
                     if p.browserPid == nil {
@@ -932,33 +944,95 @@ final class AppStore: ObservableObject {
         }
     }
 
-    func wakeProfile(_ profileName: String) {
-        busyAction = "start"
+    private func runProfileAction(_ action: String, _ args: [String], success: ((String) -> Void)? = nil) {
+        guard busyAction == nil else { return }
+        busyAction = action
         lastError = nil
+        lastNotice = nil
         Task {
-            defer { self.busyAction = nil }
+            defer {
+                busyAction = nil
+                refreshNow()
+            }
             do {
-                _ = try await CliRunner.runSb(["-p", profileName, "start"])
-                self.refreshNow()
-                self.refreshStatusAsync(for: profileName)
+                let output = try await CliRunner.runSb(args + ["--json"])
+                success?(output)
             } catch {
-                self.lastError = error.localizedDescription
+                lastError = error.localizedDescription
             }
         }
     }
 
-    func stopAll() {
-        busyAction = "stop"
+    func loadProfileDraft(_ name: String) async -> ProfileDraft? {
         lastError = nil
-        Task {
-            defer { self.busyAction = nil }
-            do {
-                _ = try await CliRunner.runSb(["stop", "--all"])
-                self.refreshNow()
-            } catch {
-                self.lastError = error.localizedDescription
+        do {
+            let output = try await CliRunner.runSb(["profile", "list", "--json"])
+            let json = try JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any]
+            guard let list = json?["profiles"] as? [[String: Any]],
+                  let row = list.first(where: { $0["name"] as? String == name }) else {
+                throw SocketRpcError.remoteError("Could not find profile “\(name)”.")
+            }
+            return ProfileDraft(
+                name: name, proxy: row["proxy"] as? String ?? "",
+                geoMode: row["geoMode"] as? String ?? "auto",
+                timezoneId: row["timezoneId"] as? String ?? "",
+                locale: row["locale"] as? String ?? "",
+                windowSize: row["windowSize"] as? String ?? "",
+                notes: row["notes"] as? String ?? ""
+            )
+        } catch {
+            lastError = error.localizedDescription
+            return nil
+        }
+    }
+
+    func createProfile(_ draft: ProfileDraft) {
+        var args = ["profile", "create", draft.name] + draft.arguments()
+        if draft.makeActive { args.append("--use") }
+        runProfileAction("create", args)
+    }
+
+    func updateProfile(_ name: String, draft: ProfileDraft, original: ProfileDraft) {
+        let changes = draft.arguments(changedFrom: original)
+        guard !changes.isEmpty else { return }
+        runProfileAction("update", ["profile", "update", name] + changes) { output in
+            if let reply = try? JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any],
+               reply["restartRequired"] as? Bool == true {
+                self.lastNotice = "Profile “\(name)” is running — restart it for changes to take effect."
             }
         }
+    }
+
+    func cloneProfile(source: String, destination: String, includeSecrets: Bool) {
+        var args = ["profile", "clone", source, destination]
+        if includeSecrets { args.append("--include-secrets") }
+        runProfileAction("clone", args)
+    }
+
+    func deleteProfile(_ name: String) {
+        var args = ["profile", "rm", name]
+        if name == "default" { args.append("--force") }
+        runProfileAction("delete", args) { _ in
+            if self.selectedProfile == name { self.selectedProfile = "default" }
+        }
+    }
+
+    func setActiveDefault(_ name: String) {
+        runProfileAction("use", ["profile", "use", name])
+    }
+
+    func wakeProfile(_ profileName: String) {
+        runProfileAction("start", ["-p", profileName, "start"]) { _ in
+            self.refreshStatusAsync(for: profileName)
+        }
+    }
+
+    func stopProfile(_ name: String) {
+        runProfileAction("stop", ["-p", name, "stop", "--force"])
+    }
+
+    func stopAll() {
+        runProfileAction("stop", ["stop", "--all"])
     }
 
     func openURLInBrowser(_ url: URL) {

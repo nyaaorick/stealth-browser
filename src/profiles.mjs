@@ -3,15 +3,16 @@
 // Isolation architecture (deliberately NO L3 hardware fingerprint spoofing/noise):
 //   * L1 (State & process isolation):
 //       profiles/<name>/
-//         profile.json      — L2 config & metadata
-//         user-data-chrome/ — Isolated Chrome user-data-dir (Keychain-backed Passkeys/cookies/storage)
-//         daemon.sock       — Per-profile Unix domain socket
-//         daemon.pid        — Per-profile daemon PID file
-//         daemon.log        — Per-profile daemon log file
-//       Plus a deterministic non-zero CGVirtualDisplay serial number per profile so multiple
-//       profiles can run concurrently on distinct macOS offscreen virtual displays.
+//         profile.json      — L2 config & metadata (schema v2)
+//         user-data-chrome/ — Isolated Chrome user-data-dir (cookies/storage/Chrome-saved credentials)
+//         vault.json        — Per-profile password + TOTP vault (0600)
+//         passkeys.json     — Per-profile software passkeys (0600)
+//         geo-state.json    — Last resolved network location (0600)
+//         session-tabs.json — Sleep/restore tab checkpoint
+//         daemon.sock/.pid/.log — Per-profile daemon endpoint, PID file and log
+//       Profiles share one offscreen virtual display pool owned by src/coordinator.mjs.
 //   * L2 (Playwright-native environment configuration):
-//       proxy, timezoneId, locale, windowSize (plus human-readable notes).
+//       proxy, geoMode (auto | manual | off), timezoneId, geolocation, locale, windowSize, notes.
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -20,6 +21,10 @@ import {
   PROFILES_DIR,
   ACTIVE_PROFILE_FILE,
   STATE_ROOT,
+  LEGACY_VAULT_FILE,
+  LEGACY_PASSKEYS_FILE,
+  canonicalPath,
+  displaySerialForPool,
   ensureSecureDir,
   isSubPath,
   socketPathForProfile,
@@ -32,11 +37,12 @@ import {
 } from './chrome-prefs.mjs';
 import { excludeFromTimeMachine } from './engine-guard.mjs';
 
-export { parseThemeColorHex };
+export { parseThemeColorHex, displaySerialForPool };
 
 export const DEFAULT_PROFILE_NAME = 'default';
 
-const PROFILE_CONFIG_VERSION = 1;
+const PROFILE_CONFIG_VERSION = 2;
+export const GEO_MODES = Object.freeze(['auto', 'manual', 'off']);
 const PROFILE_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$/;
 const RESERVED_NAMES_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 const ALLOWED_PROXY_PROTOCOLS = new Set(['http:', 'https:', 'socks5:', 'socks4:']);
@@ -94,21 +100,6 @@ export function validateProfileName(name) {
   return name;
 }
 
-function canonicalPath(targetPath) {
-  const resolved = path.resolve(targetPath);
-  const suffix = [];
-  let cur = resolved;
-  while (cur !== path.dirname(cur)) {
-    try {
-      const real = fs.realpathSync(cur);
-      return suffix.length ? path.join(real, ...suffix.reverse()) : real;
-    } catch {
-      suffix.push(path.basename(cur));
-      cur = path.dirname(cur);
-    }
-  }
-  return resolved;
-}
 
 function assertPathInsideDir(targetPath, baseDir, label) {
   const resolvedTarget = path.resolve(targetPath);
@@ -230,6 +221,11 @@ export function parseProxyUrl(proxyStr) {
   const server = `${parsed.protocol}//${parsed.host}`;
   const username = parsed.username ? safeDecodeURIComponent(parsed.username) : '';
   const password = parsed.password ? safeDecodeURIComponent(parsed.password) : '';
+  if (parsed.protocol.startsWith('socks') && (username || password)) {
+    throw new Error(
+      `Unsupported proxy "${redactProxy(trimmed)}": Chrome cannot authenticate to SOCKS proxies. Use an unauthenticated SOCKS endpoint or an HTTP/HTTPS proxy.`,
+    );
+  }
 
   return {
     server,
@@ -342,6 +338,88 @@ export function validateLocale(locale) {
   }
 }
 
+/**
+ * Validate a geo mode: "auto" (follow network egress), "manual" (explicit timezone/coordinates),
+ * or "off" (host-native). Returns null for null/undefined/''.
+ */
+export function validateGeoMode(mode) {
+  if (mode === null || mode === undefined || mode === '') return null;
+  const norm = typeof mode === 'string' ? mode.trim().toLowerCase() : '';
+  if (!GEO_MODES.includes(norm)) {
+    throw new Error(`Invalid geo mode "${mode}": expected one of ${GEO_MODES.join(', ')}.`);
+  }
+  return norm;
+}
+
+/**
+ * Validate manual coordinates given as "lat,lon[,accuracy]" or { latitude, longitude, accuracy? }.
+ * Accepts null, undefined, '', or 'none' -> returns null.
+ */
+export function parseGeolocation(input) {
+  if (input === null || input === undefined) return null;
+  let lat;
+  let lon;
+  let acc;
+  if (typeof input === 'string') {
+    const trimmed = input.trim();
+    if (!trimmed || trimmed.toLowerCase() === 'none') return null;
+    [lat, lon, acc] = trimmed.split(',').map((p) => (p.trim() === '' ? NaN : Number(p)));
+  } else if (isPlainObject(input)) {
+    ({ latitude: lat, longitude: lon, accuracy: acc } = input);
+  } else {
+    throw new Error('geolocation must be "lat,lon[,accuracy]", { latitude, longitude }, "none", or null.');
+  }
+  if (!Number.isFinite(lat) || lat < -90 || lat > 90 || !Number.isFinite(lon) || lon < -180 || lon > 180) {
+    throw new Error('Invalid geolocation: latitude must be -90..90 and longitude -180..180.');
+  }
+  const accuracy = Number.isFinite(acc) && acc > 0 ? Math.round(acc) : 50;
+  return { latitude: lat, longitude: lon, accuracy };
+}
+
+/**
+ * Validate an exact secure origin for per-origin permission grants (https://host[:port] or
+ * http://localhost / 127.0.0.1 for local development).
+ */
+export function validateGrantOrigin(origin) {
+  let parsed;
+  try {
+    parsed = new URL(typeof origin === 'string' ? origin.trim() : '');
+  } catch {
+    throw new Error(`Invalid origin "${origin}": expected an exact origin like "https://example.com".`);
+  }
+  const local = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && local)) {
+    throw new Error(`Invalid origin "${origin}": only https:// origins (or http://localhost) can be granted.`);
+  }
+  if (parsed.username || parsed.password || (parsed.pathname && parsed.pathname !== '/') || parsed.search || parsed.hash) {
+    throw new Error(`Invalid origin "${origin}": expected scheme://host[:port] without path, query, or credentials.`);
+  }
+  return parsed.origin;
+}
+
+function normalizeGeoGrants(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const item of list) {
+    try {
+      const origin = validateGrantOrigin(item);
+      if (!out.includes(origin)) out.push(origin);
+    } catch { /* drop invalid persisted entries */ }
+  }
+  return out.sort();
+}
+
+function stripProxyCredentials(proxyStr) {
+  if (!proxyStr) return { proxy: null, stripped: false };
+  try {
+    const parsed = new URL(proxyStr);
+    if (!parsed.username && !parsed.password) return { proxy: proxyStr, stripped: false };
+    return { proxy: `${parsed.protocol}//${parsed.host}`, stripped: true };
+  } catch {
+    return { proxy: null, stripped: true };
+  }
+}
+
 function normalizeNotes(notes) {
   if (notes === null || notes === undefined) return null;
   if (typeof notes !== 'string') {
@@ -383,20 +461,39 @@ function isUserDataInUse(userDataDir) {
 }
 
 /**
- * Derive a deterministic non-zero 32-bit uint (2..0xffffffff) namespaced by (stateRoot, name)
- * so dev, packaged, and custom SB_HOME profiles never collide on macOS CGVirtualDisplay serials.
- * Serial 1 remains reserved for un-namespaced direct virtual-display sessions.
+ * One-shot idempotent migration of the legacy global credential stores into profiles/default/.
+ * Atomic no-clobber move (hard link + unlink): when the destination already exists both files are
+ * left untouched, and no profile ever falls back to the global store.
  */
-export function profileSerialForName(name, stateRoot = STATE_ROOT) {
-  const validName = validateProfileName(name);
-  if (typeof stateRoot !== 'string' || !stateRoot.trim() || stateRoot.includes('\0')) {
-    throw new Error('stateRoot must be a non-empty path without NUL bytes.');
+export function migrateLegacyCredentials() {
+  const results = [];
+  const jobs = [
+    [LEGACY_VAULT_FILE, 'vault.json'],
+    [LEGACY_PASSKEYS_FILE, 'passkeys.json'],
+  ];
+  for (const [legacyPath, fileName] of jobs) {
+    let st;
+    try {
+      st = fs.lstatSync(legacyPath);
+    } catch {
+      continue;
+    }
+    if (!st.isFile()) continue;
+    const defaultDir = path.join(path.resolve(PROFILES_DIR), DEFAULT_PROFILE_NAME);
+    const target = path.join(defaultDir, fileName);
+    if (path.resolve(legacyPath) === target) continue;
+    ensureSecureDir(defaultDir);
+    try {
+      fs.linkSync(legacyPath, target);
+    } catch (err) {
+      results.push({ file: fileName, action: err?.code === 'EEXIST' ? 'kept-both' : 'failed', error: err?.code || null });
+      continue;
+    }
+    try { fs.chmodSync(target, 0o600); } catch { /* ignore */ }
+    fs.unlinkSync(legacyPath);
+    results.push({ file: fileName, action: 'moved', to: target });
   }
-  const canonicalRoot = canonicalPath(stateRoot.trim());
-  const digest = crypto.createHash('sha256')
-    .update(`${canonicalRoot}\0${validName}`)
-    .digest();
-  return (digest.readUInt32BE(0) % 0xfffffffe) + 2;
+  return results;
 }
 
 /**
@@ -435,12 +532,12 @@ export function setActiveProfileName(name) {
     throw new Error(`Profile "${validName}" does not exist. Run "sb profile create ${validName}" first.`);
   }
   ensureSecureDir(path.dirname(ACTIVE_PROFILE_FILE));
-  fs.writeFileSync(ACTIVE_PROFILE_FILE, `${validName}\n`, 'utf8');
+  writeFileAtomic(ACTIVE_PROFILE_FILE, `${validName}\n`);
   return validName;
 }
 
 /**
- * Resolve all filesystem paths and virtual-display serial for a profile.
+ * Resolve all filesystem paths (config, Chrome data, credential stores, geo state, socket) for a profile.
  *
  * Legacy compatibility:
  *   When `name` is NOT explicitly passed AND `process.env.SB_PROFILE` is set (without
@@ -485,6 +582,9 @@ export function resolveProfilePaths(name) {
   const crashpadDir = assertPathInsideDir(path.join(dir, 'crashpad'), dir, 'crashpadDir');
   const lockPath = assertPathInsideDir(path.join(dir, '.profile.lock'), dir, 'lockPath');
   const sessionPath = assertPathInsideDir(path.join(dir, 'session-tabs.json'), dir, 'sessionPath');
+  const vaultPath = assertPathInsideDir(path.join(dir, 'vault.json'), dir, 'vaultPath');
+  const passkeysPath = assertPathInsideDir(path.join(dir, 'passkeys.json'), dir, 'passkeysPath');
+  const geoStatePath = assertPathInsideDir(path.join(dir, 'geo-state.json'), dir, 'geoStatePath');
   const localStatePath = hasLegacyProfileOverride
     ? path.join(userDataDir, 'Local State')
     : assertPathInsideDir(path.join(userDataDir, 'Local State'), dir, 'localStatePath');
@@ -500,12 +600,31 @@ export function resolveProfilePaths(name) {
     crashpadDir,
     lockPath,
     sessionPath,
+    vaultPath,
+    passkeysPath,
+    geoStatePath,
     localStatePath,
     socketPath,
     pidPath,
     logPath,
-    serial: profileSerialForName(resolvedName, STATE_ROOT),
   };
+}
+
+function writeFileAtomic(filePath, text) {
+  ensureSecureDir(path.dirname(filePath));
+  const tmpPath = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+  try {
+    fs.writeFileSync(tmpPath, text, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try { fs.rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+    throw err;
+  }
+}
+
+// New profiles follow the network egress ("auto") unless an explicit timezone implies "manual".
+function resolveNewGeoMode(geoMode, timezoneId, geolocation) {
+  return geoMode || ((timezoneId || geolocation) ? 'manual' : 'auto');
 }
 
 function buildConfigRecord(name, fields = {}, existing = null) {
@@ -515,7 +634,10 @@ function buildConfigRecord(name, fields = {}, existing = null) {
     engine: 'chrome',
     name,
     proxy: fields.proxy ?? null,
+    geoMode: fields.geoMode ?? 'auto',
     timezoneId: fields.timezoneId ?? null,
+    geolocation: fields.geolocation ?? null,
+    geoGrants: fields.geoGrants ?? [],
     locale: fields.locale ?? null,
     windowSize: fields.windowSize ?? null,
     downloadDir: fields.downloadDir ?? null,
@@ -551,13 +673,26 @@ function hydrateConfig(raw, fallbackName) {
     prefs = null;
   }
   const now = new Date().toISOString();
+  const timezoneId = typeof raw?.timezoneId === 'string' && raw.timezoneId.trim() ? raw.timezoneId.trim() : null;
+  let geolocation = null;
+  try {
+    geolocation = parseGeolocation(raw?.geolocation ?? null);
+  } catch {
+    geolocation = null;
+  }
+  // Schema v1 -> v2: an explicit timezone becomes "manual"; everything else stays host-native ("off")
+  // so existing profiles never start unsolicited GeoIP lookups.
+  const geoMode = GEO_MODES.includes(raw?.geoMode) ? raw.geoMode : (timezoneId ? 'manual' : 'off');
   return {
-    version: Number.isInteger(raw?.version) ? raw.version : PROFILE_CONFIG_VERSION,
+    version: PROFILE_CONFIG_VERSION,
     engine: typeof raw?.engine === 'string' && raw.engine ? raw.engine : 'chrome',
     name: typeof raw?.name === 'string' && raw.name ? raw.name : fallbackName,
     proxy,
     proxyRedacted: redactProxy(proxy),
-    timezoneId: typeof raw?.timezoneId === 'string' && raw.timezoneId.trim() ? raw.timezoneId.trim() : null,
+    geoMode,
+    timezoneId,
+    geolocation,
+    geoGrants: normalizeGeoGrants(raw?.geoGrants),
     locale: typeof raw?.locale === 'string' && raw.locale.trim() ? raw.locale.trim() : null,
     windowSize: typeof raw?.windowSize === 'string' && raw.windowSize.trim() ? raw.windowSize.trim() : null,
     downloadDir,
@@ -570,9 +705,7 @@ function hydrateConfig(raw, fallbackName) {
 }
 
 function writeProfileConfigFile(configPath, record) {
-  ensureSecureDir(path.dirname(configPath));
-  const serialized = `${JSON.stringify(record, null, 2)}\n`;
-  fs.writeFileSync(configPath, serialized, { encoding: 'utf8', mode: 0o600 });
+  writeFileAtomic(configPath, `${JSON.stringify(record, null, 2)}\n`);
 }
 
 function readProfileConfigFile(configPath, name) {
@@ -585,7 +718,15 @@ function readProfileConfigFile(configPath, name) {
   if (!isPlainObject(parsed)) {
     throw new Error(`Invalid profile config at "${configPath}": expected JSON object.`);
   }
-  return hydrateConfig(parsed, name);
+  const config = hydrateConfig(parsed, name);
+  if (parsed.version !== PROFILE_CONFIG_VERSION) {
+    // Persist the v1 -> v2 migration once (best effort; hydration is deterministic either way).
+    try {
+      const { proxyRedacted: _redacted, ...record } = config;
+      writeProfileConfigFile(configPath, record);
+    } catch { /* read-only state root */ }
+  }
+  return config;
 }
 
 /**
@@ -606,6 +747,7 @@ export function profileExists(name) {
 export function ensureDefaultProfile(_opts = {}) {
   const paths = resolveProfilePaths(DEFAULT_PROFILE_NAME);
   ensureSecureDir(paths.dir);
+  migrateLegacyCredentials();
   ensureSecureDir(paths.userDataDir);
   ensureSecureDir(paths.downloadsDir);
   ensureSecureDir(paths.crashpadDir);
@@ -691,6 +833,8 @@ export function getProfile(name) {
     ensureDefaultProfile();
   } else if (!profileExists(resolvedName)) {
     throw new Error(`Profile "${resolvedName}" does not exist. Run "sb profile create ${resolvedName}" first.`);
+  } else {
+    migrateLegacyCredentials();
   }
 
   const paths = explicitName ? resolveProfilePaths(resolvedName) : resolveProfilePaths();
@@ -702,16 +846,32 @@ export function getProfile(name) {
  * Create a new isolated profile with validated L2 settings and an empty Chromium user-data/.
  * Throws if the profile already exists or any L2 option fails validation.
  */
-export function createProfile(name, { proxy, timezoneId, locale, windowSize, downloadDir, themeColor, prefs, notes } = {}) {
+export function createProfile(
+  name,
+  { proxy, geoMode, timezoneId, geolocation, locale, windowSize, downloadDir, themeColor, prefs, notes } = {},
+) {
   const validName = validateProfileName(name);
   if (profileExists(validName)) {
     throw new Error(`Profile "${validName}" already exists.`);
   }
+  // Case-insensitive APFS would alias "Work" and "work" onto one directory (and one account store).
+  let siblings = [];
+  try {
+    siblings = fs.readdirSync(PROFILES_DIR);
+  } catch { /* profiles dir not created yet */ }
+  const clash = siblings.find((n) => n !== validName && n.toLowerCase() === validName.toLowerCase());
+  if (clash) {
+    throw new Error(`Profile "${validName}" collides with existing profile "${clash}" (names are case-insensitive).`);
+  }
 
   // Validate all L2 fields before creating anything on disk.
+  const validTimezone = validateTimezoneId(timezoneId);
+  const validGeolocation = parseGeolocation(geolocation);
   const validated = {
     proxy: normalizeProxyString(proxy),
-    timezoneId: validateTimezoneId(timezoneId),
+    geoMode: resolveNewGeoMode(validateGeoMode(geoMode), validTimezone, validGeolocation),
+    timezoneId: validTimezone,
+    geolocation: validGeolocation,
     locale: validateLocale(locale),
     windowSize: parseWindowSizeString(windowSize),
     downloadDir: resolveDownloadDir(downloadDir),
@@ -763,9 +923,16 @@ export function updateProfile(name, patch = {}) {
 
   const has = (k) => Object.prototype.hasOwnProperty.call(patch, k) && patch[k] !== undefined;
 
+  const nextTimezone = has('timezoneId') ? validateTimezoneId(patch.timezoneId) : existing.timezoneId;
+  const nextGeolocation = has('geolocation') ? parseGeolocation(patch.geolocation) : existing.geolocation;
+  // Setting an explicit timezone/coordinates without --geo switches the profile to "manual".
+  const setsManualValue = (has('timezoneId') && nextTimezone) || (has('geolocation') && nextGeolocation);
   const updatedFields = {
     proxy: has('proxy') ? normalizeProxyString(patch.proxy) : existing.proxy,
-    timezoneId: has('timezoneId') ? validateTimezoneId(patch.timezoneId) : existing.timezoneId,
+    geoMode: (has('geoMode') && validateGeoMode(patch.geoMode)) || (setsManualValue ? 'manual' : existing.geoMode),
+    timezoneId: nextTimezone,
+    geolocation: nextGeolocation,
+    geoGrants: has('geoGrants') ? normalizeGeoGrants(patch.geoGrants) : existing.geoGrants,
     locale: has('locale') ? validateLocale(patch.locale) : existing.locale,
     windowSize: has('windowSize') ? parseWindowSizeString(patch.windowSize) : existing.windowSize,
     downloadDir: has('downloadDir') ? resolveDownloadDir(patch.downloadDir) : existing.downloadDir,
@@ -841,10 +1008,14 @@ export function listProfiles() {
 }
 
 /**
- * Clone an existing profile (both L2 profile.json and L1 Chromium user-data/) to a new name,
- * excluding transient Chrome lock/socket files (SingletonLock, SingletonSocket, SingletonCookie).
+ * Clone an existing profile to a new name. The default clone is configuration-only: no Chrome
+ * user data, vault, passkeys, or proxy credentials are copied, so the new profile starts as a
+ * separate account identity.
+ *   includeSecrets      — also copy vault.json, passkeys.json and proxy credentials.
+ *   includeBrowserState — also copy user-data-chrome/ (cookies, storage, Chrome-saved logins);
+ *                         requires a stopped source profile.
  */
-export function cloneProfile(srcName, dstName) {
+export function cloneProfile(srcName, dstName, { includeSecrets = false, includeBrowserState = false } = {}) {
   const validSrc = validateProfileName(srcName);
   const validDst = validateProfileName(dstName);
   if (validSrc === validDst) {
@@ -862,14 +1033,17 @@ export function cloneProfile(srcName, dstName) {
 
   const srcPaths = resolveProfilePaths(validSrc);
   const dstPaths = resolveProfilePaths(validDst);
-  if (isUserDataInUse(srcPaths.userDataDir)) {
-    throw new Error(`Cannot clone profile "${validSrc}" while Chromium is running. Stop it first.`);
+  if (includeBrowserState && isUserDataInUse(srcPaths.userDataDir)) {
+    throw new Error(`Cannot clone browser state of profile "${validSrc}" while Chrome is running. Stop it first.`);
   }
   const srcConfig = readProfileConfigFile(srcPaths.configPath, validSrc);
+  const clonedProxy = includeSecrets
+    ? { proxy: srcConfig.proxy, stripped: false }
+    : stripProxyCredentials(srcConfig.proxy);
 
   ensureSecureDir(dstPaths.dir);
   try {
-    if (fs.existsSync(srcPaths.userDataDir)) {
+    if (includeBrowserState && fs.existsSync(srcPaths.userDataDir)) {
       fs.cpSync(srcPaths.userDataDir, dstPaths.userDataDir, {
         recursive: true,
         verbatimSymlinks: true,
@@ -893,9 +1067,25 @@ export function cloneProfile(srcName, dstName) {
     ensureSecureDir(dstPaths.crashpadDir);
     ensureCustomDownloadDirIfSet(srcConfig.downloadDir);
 
+    if (includeSecrets) {
+      for (const key of ['vaultPath', 'passkeysPath']) {
+        let st = null;
+        try {
+          st = fs.lstatSync(srcPaths[key]);
+        } catch { /* nothing to copy */ }
+        if (st?.isFile()) {
+          fs.copyFileSync(srcPaths[key], dstPaths[key], fs.constants.COPYFILE_EXCL);
+          fs.chmodSync(dstPaths[key], 0o600);
+        }
+      }
+    }
+
     const record = buildConfigRecord(validDst, {
-      proxy: srcConfig.proxy,
+      proxy: clonedProxy.proxy,
+      geoMode: srcConfig.geoMode,
       timezoneId: srcConfig.timezoneId,
+      geolocation: srcConfig.geolocation,
+      geoGrants: srcConfig.geoGrants,
       locale: srcConfig.locale,
       windowSize: srcConfig.windowSize,
       downloadDir: srcConfig.downloadDir,
@@ -915,6 +1105,8 @@ export function cloneProfile(srcName, dstName) {
       name: validDst,
       paths: dstPaths,
       config: hydrateConfig(record, validDst),
+      included: { secrets: Boolean(includeSecrets), browserState: Boolean(includeBrowserState) },
+      proxyCredentialsStripped: clonedProxy.stripped,
     };
   } catch (err) {
     fs.rmSync(dstPaths.dir, { recursive: true, force: true });
@@ -964,7 +1156,7 @@ export function deleteProfile(name, { force = false } = {}) {
       const persisted = fs.readFileSync(ACTIVE_PROFILE_FILE, 'utf8').trim();
       if (persisted === validName) {
         ensureDefaultProfile();
-        fs.writeFileSync(ACTIVE_PROFILE_FILE, `${DEFAULT_PROFILE_NAME}\n`, 'utf8');
+        writeFileAtomic(ACTIVE_PROFILE_FILE, `${DEFAULT_PROFILE_NAME}\n`);
       }
     }
   } catch { /* ignore */ }
@@ -978,7 +1170,9 @@ export function deleteProfile(name, { force = false } = {}) {
 
 /**
  * Map a profile's L2 configuration into options ready to pass directly into `launch()`:
- *   { windowSize, vdisplayName, vdisplaySerial, contextOptions }
+ *   { windowSize, downloadDir, crashpadDir, themeColor, preferences, contextOptions }
+ * Explicit timezone/coordinates are applied only in geoMode "manual"; "auto" values are resolved
+ * at launch by src/geo.mjs and "off" keeps host-native behavior. `locale` is always manual.
  */
 export function buildLaunchOptionsFromProfile(profileConfig = {}, profileName) {
   const effectiveName = profileName !== undefined && profileName !== null
@@ -999,9 +1193,14 @@ export function buildLaunchOptionsFromProfile(profileConfig = {}, profileName) {
   if (parsedProxy) {
     contextOptions.proxy = parsedProxy;
   }
-  const timezoneId = validateTimezoneId(profileConfig?.timezoneId ?? null);
-  if (timezoneId) {
-    contextOptions.timezoneId = timezoneId;
+  const geoMode = GEO_MODES.includes(profileConfig?.geoMode)
+    ? profileConfig.geoMode
+    : (profileConfig?.timezoneId ? 'manual' : 'off');
+  if (geoMode === 'manual') {
+    const timezoneId = validateTimezoneId(profileConfig?.timezoneId ?? null);
+    if (timezoneId) contextOptions.timezoneId = timezoneId;
+    const geolocation = parseGeolocation(profileConfig?.geolocation ?? null);
+    if (geolocation) contextOptions.geolocation = geolocation;
   }
   const locale = validateLocale(profileConfig?.locale ?? null);
   if (locale) {
@@ -1012,14 +1211,10 @@ export function buildLaunchOptionsFromProfile(profileConfig = {}, profileName) {
   const customDownloadDir = resolveDownloadDir(profileConfig?.downloadDir ?? null);
   const themeColor = parseThemeColorHex(profileConfig?.themeColor ?? null);
 
-  const vdisplayName = effectiveName === DEFAULT_PROFILE_NAME
-    ? 'Stealth Virtual Display'
-    : `Stealth Virtual Display (${effectiveName})`;
-
   return {
     windowSize,
-    vdisplayName,
-    vdisplaySerial: profileSerialForName(effectiveName, STATE_ROOT),
+    geoMode,
+    geoGrants: normalizeGeoGrants(profileConfig?.geoGrants),
     downloadDir: customDownloadDir || paths.downloadsDir,
     crashpadDir: paths.crashpadDir,
     themeColor,

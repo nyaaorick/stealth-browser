@@ -5,8 +5,12 @@
 //   * Uses patchright-core for 95% of Agent / dev interactions, and CDP for background tab
 //     creation (Target.createTarget background:true), live screencast preview, window show/hide,
 //     and graceful Browser.close.
-//   * Auto-sleeps after idle timeout (default 10 min, paused while any watcher is connected):
-//     closes browser, destroys virtual display, removes socket/pid, and exits cleanly (0 RAM).
+//   * Auto-sleeps after idle timeout (default 3 min, paused while any watcher is connected):
+//     checkpoints tabs, closes browser, releases its shared-display lease, removes socket/pid, and
+//     exits cleanly (0 RAM). The resource coordinator may trim or hibernate it earlier under
+//     cross-profile memory pressure (`governor` RPC).
+//   * One daemon serves exactly one profile: credentials (vault/passkeys), geo state and Chrome
+//     data all come from that profile's directory. Mutating commands run through a serial queue.
 
 import fs from 'node:fs';
 import net from 'node:net';
@@ -29,9 +33,12 @@ import {
   validateProfileName,
   resolveProfilePaths,
   getProfile,
+  updateProfile,
   redactProxy,
+  validateGrantOrigin,
   buildLaunchOptionsFromProfile,
 } from './profiles.mjs';
+import { GeoError, resolveProfileGeo, sameTimezone, storedGeoSnapshot, toGeoSnapshot } from './geo.mjs';
 import { acquireProfileLease, withProfileLease } from './engine-guard.mjs';
 import { readPngDimensions } from './png-ansi.mjs';
 import { createTabManager } from './tabs.mjs';
@@ -94,8 +101,15 @@ const WATCH_FALLBACK_MS = 500;
 const WATCH_MAX_LINE_BYTES = 1024 * 1024;
 const EXTERNAL_URL_PROTOCOLS = new Set(['http:', 'https:', 'file:']);
 
-const PASSIVE_COMMANDS = new Set(['ping', 'status', 'subscribe']);
+// Passive commands never wake Chrome, reset the idle timer, or enter the activity log.
+// `governor` is the coordinator's internal maintenance RPC (inspect / trim / hibernate).
+const PASSIVE_COMMANDS = new Set(['ping', 'status', 'subscribe', 'governor']);
+// Mutating commands are refused during human takeover (unless forced).
 const MUTATING_COMMANDS = new Set([
+  'start',
+  'stop',
+  'switch',
+  'geo',
   'open',
   'goto',
   'back',
@@ -114,6 +128,11 @@ const MUTATING_COMMANDS = new Set([
   'login',
   'passkey-enroll',
 ]);
+// Mutating commands run one at a time per daemon so concurrent agents cannot interleave
+// navigation, tab switching, or form filling. `stop` must pre-empt the queue, and
+// `passkey-enroll` waits for a page-side ceremony that other commands have to drive.
+const UNQUEUED_MUTATIONS = new Set(['stop', 'passkey-enroll']);
+const CHECKPOINT_SHUTDOWN_REASONS = new Set(['idle-timeout', 'memory-pressure', 'display-lost']);
 
 function notifyHumanInputNeeded(profileName, stage, domain) {
   if (process.platform !== 'darwin') return;
@@ -208,6 +227,10 @@ function parseCliArgs(argv) {
   const sessionPath = !explicitProfilePath
     ? resolvedDefaults.sessionPath
     : path.join(path.dirname(effectiveProfileDir), 'session-tabs.json');
+  // Credential stores always live next to the profile's Chrome data: there is no global store.
+  const sidecar = (key, file) => (!explicitProfilePath
+    ? resolvedDefaults[key]
+    : path.join(path.dirname(effectiveProfileDir), file));
 
   return {
     profileName: effectiveProfileName,
@@ -218,6 +241,9 @@ function parseCliArgs(argv) {
     daemonLockPath,
     crashpadDir,
     sessionPath,
+    vaultPath: sidecar('vaultPath', 'vault.json'),
+    passkeysPath: sidecar('passkeysPath', 'passkeys.json'),
+    geoStatePath: sidecar('geoStatePath', 'geo-state.json'),
     explicitProfilePath,
     idleMs,
     maxActiveTabs,
@@ -246,6 +272,10 @@ const recentActivity = [];
 let takeoverActive = false;
 let lastCaller = null;
 let reqSeq = 1;
+let mutationQueue = Promise.resolve();
+let queuedMutations = 0;
+let currentGeo = null; // contract-shaped geo snapshot of the running browser
+let launchTimezoneId = null; // timezone applied natively at launch (null = host-native)
 
 const tabManager = createTabManager({
   maxActiveTabs: config.maxActiveTabs,
@@ -346,6 +376,8 @@ function sanitizeCommandSummary(cmd, params = {}) {
       return `${cmd} ${params.index !== undefined ? `#${params.index}` : ''}`.trim();
     case 'trim':
       return `trim${params.keep !== undefined ? ` (keep=${params.keep})` : ''}`;
+    case 'geo':
+      return `geo ${cleanText(params.action || 'status', 16)}`;
     default:
       return cmd;
   }
@@ -427,6 +459,7 @@ function loadProfileConfigSafe() {
 function buildStatusConfigSummary(profileConfig) {
   return {
     proxy: redactProxy(profileConfig?.proxy ?? null),
+    geoMode: profileConfig?.geoMode ?? 'off',
     timezoneId: profileConfig?.timezoneId ?? null,
     locale: profileConfig?.locale ?? null,
     windowSize: profileConfig?.windowSize ?? null,
@@ -737,17 +770,17 @@ async function ensureBrowser(launchOverrides = {}) {
       ? !isSubPath(overrideProfilePath, PROFILES_DIR)
       : config.explicitProfilePath;
 
+    // Fail closed: a named profile without a readable profile.json must never launch, otherwise
+    // Chrome would silently start without that profile's proxy / geo configuration.
     let profileLaunchOpts = null;
+    let geoPlan = null;
     if (!useExternalPath) {
-      try {
-        const profile = getProfile(config.profileName);
-        lastLoadedProfileConfig = profile.config;
-        profileLaunchOpts = buildLaunchOptionsFromProfile(profile.config, profile.name);
-      } catch {
-        // Gracefully fall back if profile.json is missing.
-        lastLoadedProfileConfig = null;
-        profileLaunchOpts = null;
-      }
+      const profile = getProfile(config.profileName);
+      lastLoadedProfileConfig = profile.config;
+      profileLaunchOpts = buildLaunchOptionsFromProfile(profile.config, profile.name);
+      // One network plan feeds both Chrome's proxy and the location lookup (launch-time only).
+      geoPlan = await resolveProfileGeo({ profileConfig: profile.config, geoStatePath: config.geoStatePath });
+      profileLaunchOpts.contextOptions = { ...profileLaunchOpts.contextOptions, ...geoPlan.contextOptions };
     }
 
     if (launchOverrides.headless === true) {
@@ -760,9 +793,12 @@ async function ensureBrowser(launchOverrides = {}) {
 
     const launchOpts = {
       visible,
+      profileName: config.profileName,
+      daemonSocket: config.socketPath,
+      // The shared display (or its coordinator) vanished: checkpoint and sleep instead of letting
+      // macOS migrate this profile's windows onto the user's desktop.
+      onDisplayLost: () => { shutdown('display-lost').catch(() => process.exit(0)); },
       ...(profileLaunchOpts?.windowSize ? { windowSize: profileLaunchOpts.windowSize } : {}),
-      ...(profileLaunchOpts?.vdisplayName ? { vdisplayName: profileLaunchOpts.vdisplayName } : {}),
-      ...(profileLaunchOpts?.vdisplaySerial ? { vdisplaySerial: profileLaunchOpts.vdisplaySerial } : {}),
       ...(profileLaunchOpts?.downloadDir ? { downloadDir: profileLaunchOpts.downloadDir } : {}),
       crashpadDir: profileLaunchOpts?.crashpadDir || config.crashpadDir,
       ...(profileLaunchOpts?.themeColor !== undefined ? { themeColor: profileLaunchOpts.themeColor } : {}),
@@ -776,6 +812,13 @@ async function ensureBrowser(launchOverrides = {}) {
     const { launch, createBackgroundTab } = await loadBrowserModule();
     const launched = await launch(profileDir, launchOpts);
     ctx = launched;
+    launchTimezoneId = profileLaunchOpts?.contextOptions?.timezoneId || null;
+    currentGeo = geoPlan ? toGeoSnapshot(geoPlan.state) : null;
+    // Geolocation stays "prompt" by default; only explicitly granted origins are pre-approved.
+    for (const origin of profileLaunchOpts?.geoGrants || []) {
+      await launched.grantPermissions(['geolocation'], { origin }).catch(() => {});
+    }
+    if (currentGeo) broadcastEvent('geo.changed', { geo: currentGeo });
     tabManager.setShuttingDown(false);
     tabManager.attachContext(ctx, {
       createBackgroundTab: (url) => createBackgroundTab(launched, url),
@@ -798,6 +841,8 @@ async function ensureBrowser(launchOverrides = {}) {
       ctx = null;
       activePage = null;
       takeoverActive = false;
+      currentGeo = null;
+      launchTimezoneId = null;
       notifyWatchersPageChanged();
       broadcastEvent('display.changed', {
         browserRunning: false,
@@ -901,6 +946,163 @@ async function takeSnapshot(page, maxChars = 6000) {
   }, maxChars);
 }
 
+/** Geo metadata for status/`sb ps`: live browser state, else last persisted state (never a lookup). */
+function geoSnapshotFor(profileConfig) {
+  if (ctx && currentGeo) return currentGeo;
+  return storedGeoSnapshot(profileConfig, config.geoStatePath);
+}
+
+function daemonState() {
+  if (takeoverActive) return 'takeover';
+  if (activeRequests.size > 0) return 'working';
+  return ctx ? 'idle' : 'sleeping';
+}
+
+/** Eligibility report for the cross-profile memory governor (never resets the idle timer). */
+function governorInspection() {
+  const reasons = [];
+  if (!ctx) reasons.push('browser-not-running');
+  if (shuttingDown) reasons.push('shutting-down');
+  if (launchingPromise) reasons.push('launching');
+  if (activeRequests.size > 0 || queuedMutations > 0) reasons.push('active-requests');
+  if (takeoverActive) reasons.push('human-takeover');
+  if (watchers.size > 0) reasons.push('active-watchers');
+  const counts = ctx ? tabManager.getCounts() : { active: 0, suspended: 0 };
+  return {
+    profile: config.profileName,
+    eligible: reasons.length === 0,
+    reasons,
+    lastActivityAt,
+    idleMs: Date.now() - lastActivityAt,
+    activeTabs: counts.active,
+    suspendedTabs: counts.suspended,
+  };
+}
+
+async function handleGovernor(action) {
+  const inspection = governorInspection();
+  if (action === 'trim') {
+    if (!inspection.eligible) return { trimmed: false, reasons: inspection.reasons };
+    const res = await tabManager.trim({ keep: 1, force: false });
+    return { trimmed: res.suspendedCount > 0, suspended: res.suspendedCount, skippedDirty: res.skippedDirtyCount };
+  }
+  if (action === 'hibernate') {
+    if (!inspection.eligible) return { hibernated: false, reasons: inspection.reasons };
+    const blockers = await tabManager.inspectHibernation();
+    if (blockers.length > 0) {
+      return { hibernated: false, reasons: ['uncheckpointable-state'], blockers };
+    }
+    // Checkpoint first; a failed checkpoint cancels the hibernation so no work is lost.
+    let checkpoint;
+    try {
+      checkpoint = await tabManager.saveSession(config.sessionPath);
+    } catch (err) {
+      return { hibernated: false, reasons: ['checkpoint-failed'], error: err?.message || String(err) };
+    }
+    if (!governorInspection().eligible) return { hibernated: false, reasons: ['became-active'] };
+    setTimeout(() => {
+      shutdown('memory-pressure', { checkpointed: true }).catch(() => process.exit(0));
+    }, 25);
+    return { hibernated: true, checkpoint: { saved: checkpoint.saved, count: checkpoint.count } };
+  }
+  return inspection;
+}
+
+async function evaluateTimezone(target) {
+  return Promise.race([
+    target.evaluate(() => Intl.DateTimeFormat().resolvedOptions().timeZone),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 1500)),
+  ]);
+}
+
+/**
+ * Compare the timezone observed in every live frame and worker with `expected`.
+ * SharedWorkers are not scriptable from here, so they are reported as `unverified`.
+ */
+async function checkTimezoneConsistency(expected) {
+  const stale = [];
+  let checked = 0;
+  let unverified = 0;
+  const probe = async (kind, target, url) => {
+    // Chrome's own component-extension workers are not observable by web content and always run
+    // in the host timezone; only web-facing contexts matter for consistency.
+    if (/^(chrome-extension|chrome|devtools):/i.test(url || '')) return;
+    try {
+      const tz = await evaluateTimezone(target);
+      checked += 1;
+      if (!sameTimezone(tz, expected)) stale.push({ kind, url: sanitizeUrlForActivity(url), timezone: tz });
+    } catch {
+      unverified += 1;
+    }
+  };
+  const jobs = [];
+  for (const page of getLivePages()) {
+    for (const frame of page.frames()) jobs.push(probe('frame', frame, frame.url()));
+    for (const worker of page.workers()) jobs.push(probe('worker', worker, worker.url()));
+  }
+  for (const sw of ctx.serviceWorkers()) jobs.push(probe('service-worker', sw, sw.url()));
+  await Promise.all(jobs);
+  try {
+    const session = await ctx.browser().newBrowserCDPSession();
+    const { targetInfos } = await session.send('Target.getTargets');
+    unverified += targetInfos.filter((t) => t.type === 'shared_worker').length;
+    await session.detach().catch(() => {});
+  } catch { /* target listing is best effort */ }
+  return { expected, checked, unverified, stale };
+}
+
+const geoSessions = new WeakMap(); // page -> CDP session kept open so a live override persists
+
+/**
+ * Explicit `sb geo sync`: re-resolve the network location (bypassing the cache) and apply it to a
+ * running browser with native CDP emulation only. A timezone that differs from the one applied at
+ * launch cannot be replaced consistently for new tabs / existing workers, so the result reports
+ * `restartRequired: true` instead of patching JavaScript.
+ */
+async function syncGeo(profile) {
+  if (profile.config.geoMode === 'off') {
+    throw new GeoError('GEO_DISABLED', `Profile "${profile.name}" has geo mode "off"; run "sb profile update ${profile.name} --geo auto" first.`);
+  }
+  const { state } = await resolveProfileGeo({
+    profileConfig: profile.config,
+    geoStatePath: config.geoStatePath,
+    bypassCache: true,
+    strict: true,
+  });
+  let restartRequired = false;
+  let consistency = null;
+  if (ctx) {
+    const expected = state.timezoneId || null;
+    await ctx.setGeolocation(state.geolocation || null);
+    if (expected) {
+      for (const page of getLivePages()) {
+        try {
+          let session = geoSessions.get(page);
+          if (!session) {
+            session = await ctx.newCDPSession(page);
+            geoSessions.set(page, session);
+          }
+          await session.send('Emulation.setTimezoneOverride', { timezoneId: expected });
+        } catch { /* reported through the consistency check below */ }
+      }
+    }
+    consistency = await checkTimezoneConsistency(expected || Intl.DateTimeFormat().resolvedOptions().timeZone);
+    const launchMatches = expected ? sameTimezone(expected, launchTimezoneId) : !launchTimezoneId;
+    restartRequired = !launchMatches || consistency.stale.length > 0;
+  }
+  currentGeo = toGeoSnapshot(state, { restartRequired });
+  broadcastEvent('geo.changed', { geo: currentGeo });
+  return {
+    profileName: config.profileName,
+    synced: true,
+    applied: Boolean(ctx),
+    browserRunning: Boolean(ctx),
+    restartRequired,
+    ...(consistency ? { consistency } : {}),
+    geo: currentGeo,
+  };
+}
+
 function buildStatusSnapshot() {
   const idleElapsedMs = Date.now() - lastActivityAt;
   const profileConfig = loadProfileConfigSafe();
@@ -923,14 +1125,18 @@ function buildStatusSnapshot() {
     subscribersCount: subscribers.size,
     takeoverActive,
     browserRunning: Boolean(ctx),
+    state: daemonState(),
     windowVisible: Boolean(ctx?.__stealth?.windowVisible),
     config: buildStatusConfigSummary(profileConfig),
+    geo: geoSnapshotFor(profileConfig),
     browser: ctx ? ctx.__stealth : getSleepingBrowserMeta(),
     tabsCount: counts.total,
     activeTabsCount: counts.active,
     suspendedTabsCount: counts.suspended,
     maxActiveTabs: counts.maxActiveTabs,
     activeUrl: activePage && !activePage.isClosed() ? activePage.url() : null,
+    activeUrlSanitized: activePage && !activePage.isClosed() ? sanitizeUrlForActivity(activePage.url()) : null,
+    lastActivityAt,
     activeRequests: [...activeRequests.values()],
     lastCaller,
     recentActivity: recentActivity.slice(-20),
@@ -942,9 +1148,10 @@ async function handleCommand(cmd, params = {}, callerMeta = null) {
     resetIdleTimer();
   }
 
-  if (takeoverActive && MUTATING_COMMANDS.has(cmd) && params.force !== true) {
+  const isReadOnlyGeo = cmd === 'geo' && (params.action || 'status') === 'status';
+  if (takeoverActive && MUTATING_COMMANDS.has(cmd) && !isReadOnlyGeo && params.force !== true) {
     throw new Error(
-      `Profile "${config.profileName}" is under manual human takeover; run "sb hide" (or pass force) before "${cmd}".`,
+      `Profile "${config.profileName}" is under manual human takeover; run "sb hide" (or pass --force) before "${cmd}".`,
     );
   }
 
@@ -954,6 +1161,40 @@ async function handleCommand(cmd, params = {}, callerMeta = null) {
 
     case 'status':
       return buildStatusSnapshot();
+
+    case 'governor':
+      return handleGovernor(params.action || 'inspect');
+
+    case 'geo': {
+      if (config.explicitProfilePath) throw new Error('Geo commands require a named profile.');
+      const profile = getProfile(config.profileName);
+      const action = params.action || 'status';
+      if (action === 'status') {
+        return { profileName: config.profileName, browserRunning: Boolean(ctx), geo: geoSnapshotFor(profile.config) };
+      }
+      if (action === 'sync') return syncGeo(profile);
+      if (action === 'grant' || action === 'revoke') {
+        const origin = validateGrantOrigin(params.origin);
+        const grants = new Set(profile.config.geoGrants);
+        if (action === 'grant') grants.add(origin);
+        else grants.delete(origin);
+        const updated = updateProfile(profile.name, { geoGrants: [...grants] });
+        if (ctx) {
+          // Permission overrides are context-wide: rebuild them from the persisted grant list.
+          await ctx.clearPermissions();
+          for (const granted of updated.config.geoGrants) {
+            await ctx.grantPermissions(['geolocation'], { origin: granted });
+          }
+        }
+        return {
+          profileName: config.profileName,
+          [action === 'grant' ? 'granted' : 'revoked']: origin,
+          geoGrants: updated.config.geoGrants,
+          applied: Boolean(ctx),
+        };
+      }
+      throw new Error(`Unknown geo action "${action}"`);
+    }
 
     case 'start': {
       if (params.idleMs && Number.isFinite(Number(params.idleMs)) && Number(params.idleMs) > 0) {
@@ -1289,7 +1530,7 @@ async function handleCommand(cmd, params = {}, callerMeta = null) {
       const page = await ensureActivePage();
       const outPath = params.path
         ? path.resolve(params.cwd || process.cwd(), params.path)
-        : path.join(ensureSecureDir(SCREENSHOTS_DIR), `screenshot-${Date.now()}.png`);
+        : path.join(ensureSecureDir(SCREENSHOTS_DIR), `screenshot-${config.profileName}-${Date.now()}.png`);
       fs.mkdirSync(path.dirname(outPath), { recursive: true });
       await page.screenshot({ path: outPath, fullPage: Boolean(params.fullPage) });
       return { path: outPath, fullPage: Boolean(params.fullPage) };
@@ -1317,6 +1558,8 @@ async function handleCommand(cmd, params = {}, callerMeta = null) {
         totpSelector: params.totpSelector,
         submitSelector: params.submitSelector,
         timeoutMs: params.timeout !== undefined ? Number(params.timeout) : undefined,
+        vaultPath: config.vaultPath,
+        passkeysPath: config.passkeysPath,
       });
 
       if (
@@ -1355,6 +1598,7 @@ async function handleCommand(cmd, params = {}, callerMeta = null) {
       const record = await enrollSoftwarePasskey(page, {
         rpId: params.rpId,
         timeoutMs: Number(params.timeout) || 90000,
+        passkeysPath: config.passkeysPath,
       });
       return { enrolled: true, passkey: record };
     }
@@ -1364,7 +1608,7 @@ async function handleCommand(cmd, params = {}, callerMeta = null) {
   }
 }
 
-async function shutdown(reason = 'signal') {
+async function shutdown(reason = 'signal', { checkpointed = false } = {}) {
   if (shuttingDown) return;
   shuttingDown = true;
   pauseIdleTimer();
@@ -1394,8 +1638,13 @@ async function shutdown(reason = 'signal') {
 
   if (ctx) {
     tabManager.setShuttingDown(true);
-    if (reason === 'idle-timeout') {
-      await tabManager.saveSession(config.sessionPath).catch(() => {});
+    if (CHECKPOINT_SHUTDOWN_REASONS.has(reason)) {
+      // Sleep-type shutdowns keep the tab session for the next wake.
+      if (!checkpointed) {
+        await tabManager.saveSession(config.sessionPath).catch((err) => {
+          console.error(`[daemon] session checkpoint failed (${reason}): ${err?.message || err}`);
+        });
+      }
     } else {
       try { fs.rmSync(config.sessionPath, { force: true }); } catch { /* ignore */ }
     }
@@ -1404,7 +1653,7 @@ async function shutdown(reason = 'signal') {
     tabManager.detachContext();
     ctx = null;
     activePage = null;
-  } else if (reason !== 'idle-timeout') {
+  } else if (!CHECKPOINT_SHUTDOWN_REASONS.has(reason)) {
     try { fs.rmSync(config.sessionPath, { force: true }); } catch { /* ignore */ }
   }
 
@@ -1449,6 +1698,16 @@ function cleanupStaleSocket(socketPath) {
   }
 }
 
+/** Run `fn` after every previously queued mutating command has settled (FIFO, one at a time). */
+function runSerialized(fn) {
+  queuedMutations += 1;
+  const run = mutationQueue.then(fn).finally(() => {
+    queuedMutations -= 1;
+  });
+  mutationQueue = run.catch(() => {});
+  return run;
+}
+
 async function executeTrackedCommand(req) {
   const cmd = req.cmd;
   const params = req.params || {};
@@ -1479,7 +1738,9 @@ async function executeTrackedCommand(req) {
   broadcastEvent('activity.start', activeEntry);
 
   try {
-    const data = await handleCommand(cmd, params, callerMeta);
+    const data = MUTATING_COMMANDS.has(cmd) && !UNQUEUED_MUTATIONS.has(cmd)
+      ? await runSerialized(() => handleCommand(cmd, params, callerMeta))
+      : await handleCommand(cmd, params, callerMeta);
     const finished = Date.now();
     const record = {
       requestId,

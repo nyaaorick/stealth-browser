@@ -180,6 +180,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         panel.makeKeyAndOrderFront(nil)
     }
 
+    nonisolated func popoverShouldClose(_ popover: NSPopover) -> Bool {
+        MainActor.assumeIsolated {
+            // Keep the transient popover open while its editor or confirmation has focus.
+            popover.contentViewController?.view.window?.attachedSheet == nil
+        }
+    }
+
     nonisolated func popoverDidClose(_ notification: Notification) {
         Task { @MainActor in
             if !self.store.isPinnedWindow {

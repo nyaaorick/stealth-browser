@@ -7,10 +7,11 @@
 // Remote detector sites that are unreachable are reported as 'skip', NEVER 'fail', so a
 // flaky network cannot be mistaken for a fingerprint regression.
 
+import http from 'node:http';
 import path from 'node:path';
 import { launch, closeBrowserGracefully } from '../index.mjs';
-import { STATE_ROOT, DEFAULT_PROFILE_DIR } from './runtime.mjs';
-import { profileSerialForName } from './profiles.mjs';
+import { DEFAULT_PROFILE_DIR } from './runtime.mjs';
+import { resolveProfileGeo, sameTimezone } from './geo.mjs';
 
 const SITE_TIMEOUT_MS = 20000; // per-site navigation budget; unreachable sites skip fast
 const SITE_READY_MS = 20000;    // extra wait for a site's JS to render its verdict
@@ -206,6 +207,131 @@ const BROWSERLEAKS = () => {
   return out;
 };
 
+// Native location consistency matrix: the timezone applied through launch options (never a JS
+// patch) must be identical in the main frame, same-/cross-origin iframes, DedicatedWorker,
+// SharedWorker and ServiceWorker. Also reads the default geolocation permission and gathers
+// WebRTC ICE candidates to confirm no non-proxied UDP route is exposed.
+const PROBE_GEO_MATRIX = async (crossOriginFrameUrl) => {
+  const read = () => ({ tz: Intl.DateTimeFormat().resolvedOptions().timeZone, offset: new Date().getTimezoneOffset() });
+  const guard = (promise) => Promise.race([
+    promise.catch((e) => ({ error: String(e?.message || e) })),
+    new Promise((resolve) => setTimeout(() => resolve({ error: 'timeout' }), 8000)),
+  ]);
+  const frameProbe = (src, id) => guard(new Promise((resolve) => {
+    const onMsg = (e) => {
+      if (e.data?.kind === 'tz-frame' && e.data.id === id) {
+        removeEventListener('message', onMsg);
+        resolve(e.data.value);
+      }
+    };
+    addEventListener('message', onMsg);
+    const el = document.createElement('iframe');
+    el.src = `${src}#${id}`;
+    document.body.appendChild(el);
+  }));
+
+  const out = { main: read() };
+  out.iframe = await frameProbe('/tz-frame.html', 'same');
+  out.crossOriginIframe = await frameProbe(crossOriginFrameUrl, 'cross');
+  out.dedicated = await guard(new Promise((resolve) => {
+    const w = new Worker('/tz-worker.js');
+    w.onmessage = (e) => { w.terminate(); resolve(e.data); };
+    w.onerror = (e) => resolve({ error: String(e.message) });
+  }));
+  out.shared = await guard(new Promise((resolve) => {
+    const w = new SharedWorker('/tz-shared.js');
+    w.port.onmessage = (e) => resolve(e.data);
+    w.onerror = (e) => resolve({ error: String(e.message) });
+    w.port.start();
+  }));
+  out.service = await guard((async () => {
+    const reg = await navigator.serviceWorker.register('/tz-service.js');
+    await navigator.serviceWorker.ready;
+    const result = await new Promise((resolve) => {
+      navigator.serviceWorker.addEventListener('message', (e) => resolve(e.data), { once: true });
+      (reg.active || reg.waiting || reg.installing).postMessage('tz');
+    });
+    await reg.unregister().catch(() => {});
+    return result;
+  })());
+  try {
+    out.geoPermission = (await navigator.permissions.query({ name: 'geolocation' })).state;
+  } catch (e) { out.geoPermission = `error: ${e.message}`; }
+  out.iceCandidates = await guard(new Promise((resolve) => {
+    const cands = [];
+    const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+    const finish = () => { try { pc.close(); } catch { /* ignore */ } resolve(cands); };
+    pc.onicecandidate = (e) => { if (e.candidate) cands.push(e.candidate.candidate); else finish(); };
+    pc.createDataChannel('probe');
+    pc.createOffer().then((offer) => pc.setLocalDescription(offer)).catch(finish);
+    setTimeout(finish, 3500);
+  }));
+  return out;
+};
+
+// The probe runs as the fixture page's own script (main world): ServiceWorker registration is not
+// available to automation-isolated worlds, and this is exactly what a real site would observe.
+const TZ_SNIPPET = '({ tz: Intl.DateTimeFormat().resolvedOptions().timeZone, offset: new Date().getTimezoneOffset() })';
+const GEO_MATRIX_PAGE = `<!doctype html><title>geo-matrix</title><body><script>
+(${PROBE_GEO_MATRIX.toString()})(location.origin.replace('localhost', '127.0.0.1') + '/tz-frame.html')
+  .then((result) => { document.documentElement.dataset.matrix = JSON.stringify(result); })
+  .catch((err) => { document.documentElement.dataset.matrix = JSON.stringify({ error: String(err) }); });
+</script></body>`;
+const GEO_MATRIX_ROUTES = {
+  '/': ['text/html', GEO_MATRIX_PAGE],
+  '/tz-frame.html': ['text/html', `<!doctype html><script>parent.postMessage({ kind: 'tz-frame', id: location.hash.slice(1), value: ${TZ_SNIPPET} }, '*');</script>`],
+  '/tz-worker.js': ['application/javascript', `postMessage(${TZ_SNIPPET});`],
+  '/tz-shared.js': ['application/javascript', `onconnect = (e) => e.ports[0].postMessage(${TZ_SNIPPET});`],
+  '/tz-service.js': ['application/javascript', `self.addEventListener('install', () => self.skipWaiting()); self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim())); self.addEventListener('message', (e) => e.source.postMessage(${TZ_SNIPPET}));`],
+};
+
+/** Serve the consistency-matrix fixtures on localhost (a secure context, so ServiceWorker works). */
+export function startGeoMatrixServer() {
+  return new Promise((resolve, reject) => {
+    const server = http.createServer((req, res) => {
+      const route = GEO_MATRIX_ROUTES[(req.url || '/').split(/[?#]/)[0]];
+      if (!route) {
+        res.writeHead(404).end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': route[0], 'Cache-Control': 'no-store' }).end(route[1]);
+    });
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address();
+      resolve({
+        url: `http://localhost:${port}/`,
+        close: () => new Promise((done) => server.close(() => done())),
+      });
+    });
+  });
+}
+
+/** Run the native timezone / geolocation / WebRTC matrix in `ctx` and return the raw observations. */
+export async function probeGeoMatrix(ctx, { timeout = 20000 } = {}) {
+  const fixture = await startGeoMatrixServer();
+  const page = await ctx.newPage();
+  try {
+    await page.goto(fixture.url, { waitUntil: 'domcontentloaded', timeout });
+    const deadline = Date.now() + 30000;
+    for (;;) {
+      const raw = await page.evaluate(() => document.documentElement.dataset.matrix || null);
+      if (raw) {
+        const matrix = JSON.parse(raw);
+        if (matrix.error) throw new Error(matrix.error);
+        return matrix;
+      }
+      if (Date.now() > deadline) throw new Error('geo consistency matrix timed out');
+      await page.waitForTimeout(250);
+    }
+  } finally {
+    await page.close().catch(() => {});
+    await fixture.close();
+  }
+}
+
+export const GEO_MATRIX_CONTEXTS = ['main', 'iframe', 'crossOriginIframe', 'dedicated', 'shared', 'service'];
+
 // ---------- harness ----------
 
 function makeChecker(results) {
@@ -264,12 +390,15 @@ export async function runFingerprint(opts = {}) {
   const profile = `${DEFAULT_PROFILE_DIR}-fingerprint-chrome`;
   const T = siteTimeoutMs;
 
+  // Launch exactly like a new production profile (geo mode "auto"): one network plan, timezone and
+  // coordinates applied natively through launch options, on a lease from the shared display pool.
+  const geo = await resolveProfileGeo({ profileConfig: { geoMode: 'auto' } });
   let stealthMeta = null;
   const ctx = await launch(profile, {
-    vdisplayName: 'Stealth Virtual Display (fingerprint-probe)',
-    vdisplaySerial: profileSerialForName('fingerprint-probe', STATE_ROOT),
+    profileName: 'fingerprint-probe',
     downloadDir: path.join(profile, 'downloads'),
     crashpadDir: path.join(profile, 'crashpad'),
+    contextOptions: geo.contextOptions,
   });
   try {
     stealthMeta = ctx.__stealth;
@@ -328,6 +457,26 @@ export async function runFingerprint(opts = {}) {
       }
       ck('screen is not headless default 800x600', !(core.screen[0] === 800 && core.screen[1] === 600), `${core.screen[0]}x${core.screen[1]}@${core.screen[2]}`);
       ck('inner < outer (real window chrome)', core.inner[1] < core.outer[1], `${core.inner[1]} < ${core.outer[1]}`);
+    }
+
+    // ---- 1b. native location / timezone / WebRTC consistency (local fixtures, zero JS patching) ----
+    try {
+      const matrix = await probeGeoMatrix(ctx, { timeout: T });
+      probes.geoMatrix = { expectedTimezone: geo.state.timezoneId || null, geoStatus: geo.state.status, ...matrix };
+      const observed = GEO_MATRIX_CONTEXTS.map((key) => `${key}=${matrix[key]?.tz || matrix[key]?.error || 'n/a'}`).join(' ');
+      const consistent = GEO_MATRIX_CONTEXTS.every(
+        (key) => matrix[key]?.tz && matrix[key].tz === matrix.main.tz && matrix[key].offset === matrix.main.offset,
+      );
+      ck('Timezone identical in main frame, iframes, DedicatedWorker, SharedWorker, ServiceWorker', consistent, observed);
+      if (geo.state.timezoneId) {
+        ck('Timezone matches the network egress location', sameTimezone(matrix.main.tz, geo.state.timezoneId), `${matrix.main.tz} vs ${geo.state.timezoneId} (${geo.state.ip})`);
+      }
+      ck('Geolocation permission defaults to "prompt"', matrix.geoPermission === 'prompt', String(matrix.geoPermission));
+      const ice = Array.isArray(matrix.iceCandidates) ? matrix.iceCandidates : null;
+      const udp = (ice || []).filter((c) => / udp /i.test(c));
+      ck('WebRTC exposes no non-proxied UDP candidates', Boolean(ice) && udp.length === 0, ice ? `${ice.length} candidate(s), ${udp.length} udp` : 'gathering failed');
+    } catch (err) {
+      ck('Native location consistency matrix ran', false, (err?.message || String(err)).split('\n')[0]);
     }
 
     // ---- 2. HTTP-level Client Hints on main document ----

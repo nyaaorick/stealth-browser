@@ -18,7 +18,7 @@ enum CaptureState: Equatable {
 
 struct CaptureTarget: Equatable {
     let displayId: CGDirectDisplayID
-    let browserPid: pid_t?
+    let browserPid: pid_t
     let browserExe: String?
     let generation: Int?
 }
@@ -73,7 +73,8 @@ final class DisplayCaptureManager: NSObject, ObservableObject, SCStreamOutput, S
         shouldStream: Bool,
         takeoverActive: Bool
     ) {
-        guard shouldStream, !takeoverActive, let targetId = displayId, targetId > 0 else {
+        guard shouldStream, !takeoverActive, let browserPid, browserPid > 0,
+              let targetId = displayId, targetId > 0 else {
             stopCapture()
             return
         }
@@ -83,7 +84,6 @@ final class DisplayCaptureManager: NSObject, ObservableObject, SCStreamOutput, S
             return
         }
 
-        let validPid: pid_t? = if let p = browserPid, p > 0 { p } else { nil }
         let normalizedExe: String? = {
             guard let raw = browserExe?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
                 return nil
@@ -92,7 +92,7 @@ final class DisplayCaptureManager: NSObject, ObservableObject, SCStreamOutput, S
         }()
         let nextTarget = CaptureTarget(
             displayId: targetId,
-            browserPid: validPid,
+            browserPid: browserPid,
             browserExe: normalizedExe,
             generation: generation
         )
@@ -120,6 +120,7 @@ final class DisplayCaptureManager: NSObject, ObservableObject, SCStreamOutput, S
     }
 
     func stopCapture(nextState: CaptureState = .idle) {
+        broadcastSurface(nil)
         cancelRetry()
         cancelFrameWatchdog()
         transitionNonce &+= 1
@@ -135,7 +136,6 @@ final class DisplayCaptureManager: NSObject, ObservableObject, SCStreamOutput, S
         let pending = pendingStream
         stream = nil
         pendingStream = nil
-        broadcastSurface(nil)
         state = nextState
 
         if let existing {
@@ -197,49 +197,20 @@ final class DisplayCaptureManager: NSObject, ObservableObject, SCStreamOutput, S
 
     private func resolveTargetApplication(
         in content: SCShareableContent,
-        display: SCDisplay,
         target: CaptureTarget
     ) -> SCRunningApplication? {
-        if let pid = target.browserPid, pid > 0 {
-            guard let app = content.applications.first(where: { $0.processID == pid }) else {
-                return nil
-            }
-            if let runningApp = NSRunningApplication(processIdentifier: pid),
-               let exeURL = runningApp.executableURL {
-                let matchesExpectedExe = target.browserExe.map {
-                    AppPaths.pathsEqual(exeURL, URL(fileURLWithPath: $0))
-                } ?? false
-                let matchesKernel = AppPaths.matchesKernelExecutable(exeURL)
-                if !matchesExpectedExe && !matchesKernel && app.bundleIdentifier != "com.google.Chrome" {
-                    return nil
-                }
-            }
-            return app
+        let pid = target.browserPid
+        guard let app = content.applications.first(where: { $0.processID == pid }),
+              let exe = NSRunningApplication(processIdentifier: pid)?.executableURL,
+              AppPaths.matchesKernelExecutable(exe) else { return nil }
+        if let expected = target.browserExe, !AppPaths.pathsEqual(exe, URL(fileURLWithPath: expected)) {
+            return nil
         }
-
-        // Only when browserPid is absent, allow matching a unique verified embedded kernel app
-        // that owns a window inside this virtual display's bounds (never host Chrome).
-        let displayFrame = display.frame
-        var matchedByPid: [pid_t: SCRunningApplication] = [:]
-        for window in content.windows {
-            guard let owner = window.owningApplication else { continue }
-            guard window.frame.intersects(displayFrame) else { continue }
-            guard let runningApp = NSRunningApplication(processIdentifier: owner.processID),
-                  let exeURL = runningApp.executableURL else {
-                continue
-            }
-            let matchesExpectedExe = target.browserExe.map {
-                AppPaths.pathsEqual(exeURL, URL(fileURLWithPath: $0))
-            } ?? false
-            if matchesExpectedExe || AppPaths.matchesKernelExecutable(exeURL) {
-                matchedByPid[owner.processID] = owner
-            }
-        }
-        guard matchedByPid.count == 1 else { return nil }
-        return matchedByPid.values.first
+        return app
     }
 
     private func startCapture(target: CaptureTarget) {
+        broadcastSurface(nil)
         cancelFrameWatchdog()
         transitionNonce &+= 1
         let nonce = transitionNonce
@@ -257,7 +228,6 @@ final class DisplayCaptureManager: NSObject, ObservableObject, SCStreamOutput, S
             pendingStream = nil
             pending.stopCapture { _ in }
         }
-        broadcastSurface(nil)
 
         SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) { [weak self] content, error in
             DispatchQueue.main.async {
@@ -288,13 +258,8 @@ final class DisplayCaptureManager: NSObject, ObservableObject, SCStreamOutput, S
                     return
                 }
 
-                guard let targetApp = self.resolveTargetApplication(in: content, display: display, target: target) else {
-                    let msg: String
-                    if let pid = target.browserPid {
-                        msg = "Chrome process (pid \(pid)) is not visible to ScreenCaptureKit yet."
-                    } else {
-                        msg = "Waiting for verified Chrome process on display #\(target.displayId)."
-                    }
+                guard let targetApp = self.resolveTargetApplication(in: content, target: target) else {
+                    let msg = "Could not verify the browser process (PID \(target.browserPid)) for preview."
                     self.scheduleRetry(for: target, nonce: nonce, timeoutMessage: msg)
                     return
                 }

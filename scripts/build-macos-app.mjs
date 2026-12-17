@@ -82,6 +82,7 @@ async function main() {
   run('xcrun', [
     'swiftc', '-swift-version', '5', '-O',
     '-target', 'arm64-apple-macos13.0',
+    '-warnings-as-errors',
     '-framework', 'AppKit',
     '-framework', 'SwiftUI',
     '-framework', 'ScreenCaptureKit',
@@ -114,10 +115,8 @@ async function main() {
   const stagedEngineGuard = path.join(helpersDir, 'engine-guard');
   const hasPrebuiltEngineGuard = isExecutable(prebuiltEngineGuard);
   const hasEngineGuardSrc = fs.existsSync(engineGuardSrc);
-  const shouldBuildEngineGuard = hasEngineGuardSrc && (
-    !hasPrebuiltEngineGuard
-    || fs.statSync(engineGuardSrc).mtimeMs > fs.statSync(prebuiltEngineGuard).mtimeMs
-  );
+  // Always rebuild from source when it is available so a release can never ship a stale helper.
+  const shouldBuildEngineGuard = hasEngineGuardSrc;
   if (shouldBuildEngineGuard) {
     console.log('[build-app] compiling native/engine-guard.m');
     run('xcrun', [
