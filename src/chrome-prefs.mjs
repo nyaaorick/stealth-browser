@@ -407,7 +407,7 @@ function removeManagedThemeKeys(prefsObj) {
  */
 export function applyManagedPreferences(
   userDataDir,
-  { downloadDir = null, preferences = null, themeColor = undefined } = {},
+  { downloadDir = null, preferences = null, themeColor = undefined, locale = 'en-US' } = {},
 ) {
   if (typeof userDataDir !== 'string' || !userDataDir.trim()) {
     return null;
@@ -484,6 +484,13 @@ export function applyManagedPreferences(
     includeProfileExitState: isFreshProfile || !hasExistingExitType,
     themeColor: normalizedThemeColor,
   });
+  // Chrome can restore selected_languages from an earlier run before the first navigation.
+  const languages = [...new Set([locale, locale.split('-')[0]])].join(',');
+  managed.intl = {
+    ...(isPlainObject(managed.intl) ? managed.intl : {}),
+    accept_languages: languages,
+    selected_languages: languages,
+  };
   deepMergeInto(existing, managed);
 
   writeJsonAtomic(prefsPath, existing);

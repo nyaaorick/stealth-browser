@@ -548,9 +548,10 @@ export async function launch(userDataDir, opts = {}) {
   ensureSecureDir(effectiveCrashpadDir);
   excludeFromTimeMachine(effectiveCrashpadDir);
 
+  const locale = restContextOptions.locale || 'en-US';
   if (trimmedUserDataDir) {
     healStaleSingletonLocks(trimmedUserDataDir);
-    applyManagedPreferences(trimmedUserDataDir, { downloadDir, preferences, themeColor });
+    applyManagedPreferences(trimmedUserDataDir, { downloadDir, preferences, themeColor, locale });
   }
 
   const useVirtualDisplay = virtualDisplay !== undefined
@@ -591,6 +592,7 @@ export async function launch(userDataDir, opts = {}) {
   ];
 
   const baseArgs = [
+    `--lang=${locale}`,
     '--disable-blink-features=AutomationControlled',
     `--disable-features=${disabledFeatures.join(',')}`,
     ...(parsedWindow ? [`--window-size=${parsedWindow.str}`] : []),
@@ -617,6 +619,7 @@ export async function launch(userDataDir, opts = {}) {
     acceptDownloads: true,
     ...(process.platform === 'darwin' ? { chromiumSandbox: true } : {}),
     ...restContextOptions,
+    locale,
     env: buildScopedChromeEnv(effectiveCrashpadDir, ctxEnv),
     executablePath: kernel.binary,
     headless: false,

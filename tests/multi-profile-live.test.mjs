@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile, execFileSync } from 'node:child_process';
@@ -26,6 +27,7 @@ function makeEnv(t, extra = {}) {
     TMPDIR: process.env.TMPDIR || os.tmpdir(),
     SB_HOME: home,
     SB_SOCKET_DIR: sock,
+    SB_VDISPLAY_SIZE: process.env.SB_VDISPLAY_SIZE || "",
     ...extra,
   };
   t.after(async () => {
@@ -152,9 +154,12 @@ test('concurrent profiles: batch start on one shared display, sb ps, input-order
   // --- distinct credentials and native timezone / geolocation / WebRTC parity per profile ---
   await sbJson(env, ['-p', 'a', 'vault', 'add', 'example.com', '--user', 'account-a', '--pass', 'pw-a', '--json']);
   assert.equal((await sbJson(env, ['-p', 'b', 'vault', 'list', '--json'])).total, 0);
-  const tzExpr = 'JSON.stringify({ tz: Intl.DateTimeFormat().resolvedOptions().timeZone, off: new Date(2026, 0, 1).getTimezoneOffset(), dpr: devicePixelRatio, size: [outerWidth, outerHeight] })';
+  const tzExpr = 'JSON.stringify({ language: navigator.language, locale: Intl.DateTimeFormat().resolvedOptions().locale, tz: Intl.DateTimeFormat().resolvedOptions().timeZone, off: new Date(2026, 0, 1).getTimezoneOffset(), dpr: devicePixelRatio, size: [outerWidth, outerHeight] })';
   const evals = await sbJson(env, ['-p', 'a,b', 'eval', tzExpr]);
   const [pageA, pageB] = evals.results.map((r) => JSON.parse(r.data.result));
+  for (const page of [pageA, pageB]) {
+    assert.deepEqual([page.language, page.locale], ['en-US', 'en-US']);
+  }
   assert.deepEqual([pageA.tz, pageA.off], ['Asia/Tokyo', -540]);
   assert.equal(pageB.tz, Intl.DateTimeFormat().resolvedOptions().timeZone, 'geo "off" keeps the host timezone');
   assert.equal(pageA.dpr, 2);
@@ -273,4 +278,57 @@ test('memory governor hibernates LRU inactive profiles to 0 RAM and protects bus
   const woken = await sbJson(env, ['-p', 'lru', 'tabs', '--json']);
   assert.equal(woken.total, 2);
   assert.deepEqual(woken.tabs.map((tab) => new URL(tab.url).pathname).sort(), ['/lru-one', '/lru-two']);
+});
+
+test('virtual takeover keeps Chrome offscreen and blocks automation until release', {timeout: 90000}, async t => {
+  const {env} = makeEnv(t);
+  await sbJson(env, ['profile','create','pilot','--geo','off','--window-size','1600x1000','--json']);
+  const cli = (...args) => sbJson(env,['-p','pilot',...args,'--json']);
+  const server = http.createServer((req,res) => {
+    res.setHeader('Content-Type','text/html; charset=utf-8');
+    res.end('<body style="height:4000px;margin:0"><input style="width:240px;height:90px">');
+  });
+  await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
+  t.after(() => server.close());
+  await cli('open', 'http://127.0.0.1:' + server.address().port + '/');
+  const snap = await cli('status');
+  const rpc = (cmd,params={}) => new Promise((resolve,reject) => {
+    const conn = net.connect(snap.socket, () => conn.write(JSON.stringify({cmd,params})+'\n'));
+    conn.on('error', reject);
+    let buf = '';
+    conn.on('data', data => {
+      buf += data;
+      if (!buf.includes('\n')) return;
+      conn.end();
+      const r = JSON.parse(buf);
+      if (r.ok) resolve(r.data);
+      else reject(new Error(r.error));
+    });
+  });
+  const {token} = await rpc('takeover');
+  const live = await rpc('status');
+  assert.equal(live.takeoverActive,true);
+  assert.equal(live.windowVisible,false);
+  assert.equal(live.browser.vdisplay.displayId,snap.browser.vdisplay.displayId);
+  await assert.rejects(rpc('eval',{expr:'1',force:true}),/takeover/i);
+  await assert.rejects(rpc('open-external',{url:'https://example.com'}),/takeover/i);
+  await assert.rejects(rpc('show'), /Show on Desktop/);
+  await assert.rejects(rpc('preview-input',{token,kind:'text',text:'stale'}), /Unknown command/);
+  await rpc('hide');
+  assert.equal((await rpc('status')).takeoverActive, false);
+  assert.equal((await rpc('eval', {expr:'1+1'})).result, 2);
+  assert.deepEqual((await rpc('eval',{expr:'[document.querySelector("input").value,scrollY>0]'})).result,['',false]);
+  const second = await rpc('takeover');
+  assert.notEqual(second.token, token);
+  await assert.rejects(rpc('show', {token}), /Show on Desktop/);
+  const desktop = await rpc('show', {token:second.token});
+  assert.equal(desktop.browserPid, snap.browser.pid);
+  assert.equal((await rpc('status')).windowVisible, true);
+  await rpc('hide');
+  assert.equal((await rpc('status')).windowVisible, false);
+  const direct = await rpc('show');
+  assert.equal(direct.browserPid, snap.browser.pid);
+  assert.equal(direct.takeoverActive, true);
+  await rpc('hide');
+  assert.equal((await rpc('status')).takeoverActive, false);
 });

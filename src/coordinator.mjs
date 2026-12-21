@@ -259,7 +259,7 @@ async function runCoordinator() {
       if (!handle) {
         throw new Error(
           `Could not create the shared virtual display ${key} (${lastErr?.message || 'unknown error'}). `
-          + 'If another StealthBrowser state root is running, stop it first ("sb stop --all").',
+          + 'If another Stealth Pilot state root is running, stop it first ("sb stop --all").',
         );
       }
       entry.handle = handle;

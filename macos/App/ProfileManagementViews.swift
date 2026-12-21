@@ -83,9 +83,16 @@ struct ProfileEditorSheet: View {
                         Text("Off").tag("off")
                     }
                     .pickerStyle(.segmented)
-                    TextField("Time zone", text: $draft.timezoneId, prompt: Text("Asia/Tokyo"))
-                        .disabled(draft.geoMode != "manual")
-                    TextField("Locale", text: $draft.locale, prompt: Text("en-US"))
+                    if draft.geoMode == "manual" {
+                        TextField("Time zone", text: $draft.timezoneId, prompt: Text("IANA time zone"))
+                    } else {
+                        LabeledContent("Time zone", value: draft.geoMode == "auto" ? "Detected from IP address" : "System setting")
+                    }
+                    if draft.geoMode == "manual" || !(original?.locale ?? "").isEmpty || !draft.locale.isEmpty {
+                        TextField("Language", text: $draft.locale, prompt: Text("English (US)"))
+                    } else {
+                        LabeledContent("Language", value: "English (US)")
+                    }
                     TextField("Window size", text: $draft.windowSize, prompt: Text("1440x900"))
                     TextField("Notes", text: $draft.notes)
                     if mode == .create {
@@ -144,6 +151,10 @@ struct ProfileActions: View {
     var body: some View {
         let name = profile.name
         Group {
+            if !profile.windowVisible && !profile.takeoverActive {
+                Button("Take Over on Virtual Display") { store.toggleControl(profile, virtual: true) }
+                Divider()
+            }
             Button("Edit…") { editor = .edit(name) }
             Button("Clone…") { editor = .clone(name) }
             Button("Delete…", role: .destructive) { deletion = name }

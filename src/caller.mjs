@@ -45,7 +45,7 @@ function labelForCallerId(id) {
   if (found) return found.label;
   if (id === 'shell') return 'Interactive Shell';
   if (id === 'script') return 'Script';
-  if (id === 'app') return 'StealthBrowser App';
+  if (id === 'app') return 'Stealth Pilot App';
   return id === 'unknown' ? 'Unknown' : id;
 }
 

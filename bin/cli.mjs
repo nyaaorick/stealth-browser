@@ -1242,7 +1242,7 @@ async function runDoctor(jsonMode, opts = {}) {
   if (!report.kernel.ok) report.ok = false;
 
   // 1b. Signature & cryptographic integrity (macOS): verify nested genuine Chrome bundle (EQHXZ8M8AV)
-  // and, when packaged, verify outer StealthBrowser.app (3K364SBQT3).
+  // and, when packaged, verify outer Stealth Pilot.app (3K364SBQT3).
   if (process.platform === 'darwin' && report.kernel.ok) {
     const kernelBundle = findAppBundle(report.kernel.path);
     const integrity = verifyKernelBundleIntegrity(kernelBundle, resolvedKernel);
@@ -1280,7 +1280,7 @@ async function runDoctor(jsonMode, opts = {}) {
         };
       } else {
         outerSigOk = false;
-        report.codesign.outerApp = { ok: false, output: 'outer StealthBrowser.app not found' };
+        report.codesign.outerApp = { ok: false, output: 'outer Stealth Pilot.app not found' };
       }
     }
 
@@ -1462,7 +1462,7 @@ function parseFlags(rawArgs) {
     if (opt === '--json') flags.json = true;
     else if (opt === '--headless') {
       throw new Error(
-        'Option "--headless" has been removed. StealthBrowser runs headed Chrome in offscreen virtual-display mode by default, or pass "--visible" for foreground desktop mode.',
+        'Option "--headless" has been removed. Stealth Pilot runs headed Chrome in offscreen virtual-display mode by default, or pass "--visible" for foreground desktop mode.',
       );
     }
     else if (opt === '--visible') flags.visible = true;

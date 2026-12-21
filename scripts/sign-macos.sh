@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# scripts/sign-macos.sh — Sign slim StealthBrowser.app binaries bottom-up with Developer ID + Hardened Runtime
+# scripts/sign-macos.sh — Sign slim Stealth Pilot.app binaries bottom-up with Developer ID + Hardened Runtime
 # (3K364SBQT3), verify embedded Resources/kernel-lock.json, and run strict Mach-O audits.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-APP="${1:-$ROOT_DIR/dist/StealthBrowser.app}"
+APP="${1:-$ROOT_DIR/dist/Stealth Pilot.app}"
 SIGN_IDENTITY="${SB_SIGN_IDENTITY:-Developer ID Application: Pixel Psyche LLC (3K364SBQT3)}"
 ENT_DIR="$ROOT_DIR/macos/entitlements"
 
@@ -21,6 +21,7 @@ fi
 KERNEL_LOCK="$APP/Contents/Resources/kernel-lock.json"
 LEGACY_EMBEDDED_CHROME="$APP/Contents/Helpers/browser/kernel/Google Chrome.app"
 ENGINE_GUARD_BIN="$APP/Contents/Helpers/engine-guard"
+APP_ENTITLEMENTS="$ENT_DIR/app.plist"
 
 if [[ ! -f "$KERNEL_LOCK" || -L "$KERNEL_LOCK" ]]; then
   echo "error: Resources/kernel-lock.json missing at $KERNEL_LOCK" >&2
@@ -32,6 +33,10 @@ if [[ -e "$LEGACY_EMBEDDED_CHROME" ]]; then
 fi
 if [[ ! -f "$ENGINE_GUARD_BIN" || -L "$ENGINE_GUARD_BIN" ]]; then
   echo "error: engine-guard helper missing at $ENGINE_GUARD_BIN" >&2
+  exit 1
+fi
+if [[ ! -f "$APP_ENTITLEMENTS" || -L "$APP_ENTITLEMENTS" ]]; then
+  echo "error: app entitlements missing at $APP_ENTITLEMENTS" >&2
   exit 1
 fi
 
@@ -62,15 +67,15 @@ sign_bin "$ENGINE_GUARD_BIN"
 sign_bin "$APP/Contents/MacOS/sb"
 
 echo "[sign] 2/2 signing StealthBrowser binary & outer bundle..."
-sign_bin "$APP/Contents/MacOS/StealthBrowser"
-sign_bin "$APP"
+sign_bin "$APP/Contents/MacOS/StealthBrowser" "$APP_ENTITLEMENTS"
+sign_bin "$APP" "$APP_ENTITLEMENTS"
 
-echo "[verify] running strict deep verification on StealthBrowser.app..."
+echo "[verify] running strict deep verification on Stealth Pilot.app..."
 codesign --verify --deep --strict --verbose=4 "$APP"
 
 echo "[verify] auditing all Mach-O signatures and entitlements inside slim bundle..."
 python3 - "$APP" <<'PY'
-import os, re, subprocess, sys
+import os, plistlib, re, subprocess, sys
 
 app = os.path.abspath(sys.argv[1])
 expected_outer = {
@@ -114,12 +119,39 @@ if missing_outer:
 if unexpected:
     bad.append("Unexpected extra Mach-O binaries inside slim bundle: " + ", ".join(unexpected))
 
+ent_res = subprocess.run(
+    ["codesign", "-d", "--entitlements", "-", "--xml", app],
+    capture_output=True,
+)
+if ent_res.returncode != 0:
+    bad.append(f"Failed reading outer app entitlements: {ent_res.stderr.decode('utf-8', 'replace').strip()}")
+else:
+    try:
+        app_ent = plistlib.loads(ent_res.stdout)
+    except Exception as exc:
+        bad.append(f"Failed parsing outer app entitlements plist: {exc}")
+    else:
+        for key in ("com.apple.security.device.audio-input", "com.apple.security.device.camera"):
+            if app_ent.get(key) is not True:
+                bad.append(f"Missing or false app entitlement {key} on {app}")
+
+info_plist_path = os.path.join(app, "Contents", "Info.plist")
+try:
+    with open(info_plist_path, "rb") as fh:
+        info_plist = plistlib.load(fh)
+    for key in ("NSScreenCaptureUsageDescription", "NSMicrophoneUsageDescription", "NSCameraUsageDescription"):
+        val = info_plist.get(key)
+        if not isinstance(val, str) or not val.strip():
+            bad.append(f"Missing or empty Info.plist usage description {key} in {info_plist_path}")
+except Exception as exc:
+    bad.append(f"Failed reading Info.plist at {info_plist_path}: {exc}")
+
 if bad:
     print("\n".join(bad), file=sys.stderr)
     sys.exit(1)
 
 print(
-    f"✅ Audited {checked} outer Mach-O binaries (all 3K364SBQT3+Hardened Runtime), zero adhoc/get-task-allow, zero embedded Chrome binaries."
+    f"✅ Audited {checked} outer Mach-O binaries (all 3K364SBQT3+Hardened Runtime, audio-input/camera entitlements & Info.plist usage descriptions verified), zero adhoc/get-task-allow, zero embedded Chrome binaries."
 )
 PY
 

@@ -479,11 +479,14 @@ final class AppStore: ObservableObject {
     private var kernelInstallCancelled: Bool = false
 
     static let engineDockActivationNotification = Notification.Name("com.pixelpsyche.stealthbrowser.engineDockActivation")
+    @Published private(set) var control: PreviewControl?
+    @Published var insideChrome = false
+    var onControlChange: ((Bool) -> Void)?
     var onEngineDockActivation: ((String) -> Void)?
 
     private static let appCallerMeta: [String: Any] = [
         "caller": "app",
-        "label": "StealthBrowser App",
+        "label": "Stealth Pilot App",
         "kind": "app",
         "confidence": "explicit",
     ]
@@ -571,6 +574,7 @@ final class AppStore: ObservableObject {
             subscriptions.removeValue(forKey: subName)
         }
 
+        if let name = control?.name, !liveNames.contains(name) { endControl(for: name) }
         profiles = nextList
         if !profiles.contains(where: { $0.name == selectedProfile }) {
             selectedProfile = busyAction == "delete" ? "default" : discovered.active
@@ -753,6 +757,7 @@ final class AppStore: ObservableObject {
             }
             refreshStatusAsync(for: name)
         case "display.changed":
+            if payload["browserRunning"] as? Bool == false { endControl(for: name) }
             let browser = payload["browser"] as? [String: Any]
             let identity = extractBrowserIdentity(from: payload)
             var needsStatusSync = false
@@ -783,14 +788,20 @@ final class AppStore: ObservableObject {
                 refreshStatusAsync(for: name)
             }
         case "takeover.changed":
+            if payload["takeoverActive"] as? Bool != true || payload["windowVisible"] as? Bool == true {
+                endControl(for: name)
+            }
             mutateProfile(name) { p in
                 p.takeoverActive = (payload["takeoverActive"] as? Bool) ?? false
                 p.windowVisible = (payload["windowVisible"] as? Bool) ?? p.takeoverActive
             }
             if let profile = profiles.first(where: { $0.name == name }), !profile.takeoverActive {
+                ChromeFocus.shared.end(profile: name)
                 clearProgrammaticShow(for: name)
             }
         case "end":
+            ChromeFocus.shared.end(profile: name)
+            endControl(for: name)
             markDisconnected(profileName: name)
         default:
             break
@@ -848,6 +859,7 @@ final class AppStore: ObservableObject {
     }
 
     private func surfaceMonitorForEngineActivation(profileName: String, pid: pid_t) {
+        guard control == nil, busyAction != "takeover" else { return }
         if !profileName.isEmpty {
             selectedProfile = profileName
         }
@@ -864,6 +876,7 @@ final class AppStore: ObservableObject {
 
     func handleEngineDockActivation(pid: pid_t, executableURL: URL?) {
         guard pid > 0 else { return }
+        ChromeFocus.shared.activationChanged(pid)
         if let selfExe = Bundle.main.executableURL, AppPaths.pathsEqual(executableURL, selfExe) {
             return
         }
@@ -871,6 +884,10 @@ final class AppStore: ObservableObject {
         let pidInt = Int(pid)
         if let matched = profiles.first(where: { $0.browserRunning && $0.browserPid == pidInt }) {
             if let exe = executableURL, isHostSystemChrome(exe), !isManagedKernelExecutable(exe) {
+                return
+            }
+            if matched.windowVisible && matched.takeoverActive {
+                ChromeFocus.shared.show(pid: pidInt, profile: matched.name, activate: false)
                 return
             }
             if matched.takeoverActive || matched.windowVisible || isProgrammaticShowActive(for: matched.name) {
@@ -905,41 +922,63 @@ final class AppStore: ObservableObject {
         surfaceMonitorForEngineActivation(profileName: targetName, pid: pid)
     }
 
-    func toggleShowHide(profileName: String) {
-        guard let profile = profiles.first(where: { $0.name == profileName }) else { return }
-        let isShowing = profile.windowVisible || profile.takeoverActive
-        let cmd = isShowing ? "hide" : "show"
+    func endControl(for name: String) {
+        guard control?.name == name else { return }
+        control?.cancel()
+        control = nil
+        onControlChange?(false)
+    }
+
+    func toggleControl(_ profile: ProfileLiveState, virtual: Bool = false, desktop: Bool = false) {
+        guard busyAction == nil else { return }
+        let name = profile.name
+        let active = profile.takeoverActive || profile.windowVisible || control?.name == name
+        let cmd = desktop ? "show" : (active ? "hide" : (virtual ? "takeover" : "show"))
+        guard cmd != "takeover" || control == nil else { return }
+        if cmd == "takeover", !CGPreflightScreenCaptureAccess(), !CGRequestScreenCaptureAccess() {
+            lastError = "Allow Screen Recording for virtual control, or use Show on Desktop."
+            return
+        }
         busyAction = cmd
         lastError = nil
-        if cmd == "show" {
-            markProgrammaticShow(for: profileName, seconds: 6.0)
-        } else {
-            clearProgrammaticShow(for: profileName)
-        }
-
+        if cmd == "show" { markProgrammaticShow(for: name, seconds: 6) }
+        else { clearProgrammaticShow(for: name) }
         Task {
             defer { self.busyAction = nil }
             do {
-                if profile.running && FileManager.default.fileExists(atPath: profile.socketPath) {
-                    _ = try await UnixSocketRpc.send(
-                        socketPath: profile.socketPath,
-                        cmd: cmd,
-                        meta: Self.appCallerMeta,
-                        timeoutSec: 30.0
-                    )
+                let reply: [String:Any]
+                if cmd != "takeover" && (!profile.running || !FileManager.default.fileExists(atPath: profile.socketPath)) {
+                    let output = try await CliRunner.runSb(["-p", name, cmd, "--json"])
+                    reply = try JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String:Any] ?? [:]
                 } else {
-                    _ = try await CliRunner.runSb(["-p", profileName, cmd])
+                    if !FileManager.default.fileExists(atPath: profile.socketPath) {
+                        _ = try await CliRunner.runSb(["-p", name, "start"])
+                    }
+                    var params: [String:Any] = [:]
+                    if desktop, let control, control.name == name { params["token"] = control.token }
+                    reply = try await UnixSocketRpc.send(socketPath: profile.socketPath, cmd: cmd, params: params,
+                                                         meta: Self.appCallerMeta, timeoutSec: 60)
+                }
+                if cmd == "takeover", let token = reply["token"] as? String {
+                    selectedProfile = name
+                    control = PreviewControl(name: name, token: token)
+                    onControlChange?(true)
+                } else {
+                    endControl(for: name)
                 }
                 if cmd == "show" {
-                    self.markProgrammaticShow(for: profileName, seconds: 1.0)
+                    markProgrammaticShow(for: name, seconds: 1)
+                    let pid = (reply["browserPid"] as? Int) ?? profiles.first(where: { $0.name == name })?.browserPid
+                    if let pid { ChromeFocus.shared.show(pid: pid, profile: name) }
+                } else if cmd == "hide" {
+                    ChromeFocus.shared.end(profile: name)
                 }
-                self.refreshNow()
-                self.refreshStatusAsync(for: profileName)
+                refreshNow()
+                refreshStatusAsync(for: name)
             } catch {
-                if cmd == "show" {
-                    self.clearProgrammaticShow(for: profileName)
-                }
-                self.lastError = error.localizedDescription
+                clearProgrammaticShow(for: name)
+                lastError = error.localizedDescription.contains("Unknown command")
+                    ? "Restart this profile to enable Take Over with the updated browser." : error.localizedDescription
             }
         }
     }
@@ -1062,7 +1101,7 @@ final class AppStore: ObservableObject {
                     _ = try await CliRunner.runSb(["-p", target, "open-external", url.absoluteString])
                 }
                 self.markProgrammaticShow(for: target, seconds: 1.0)
-                self.selectedProfile = target
+                if self.control == nil { self.selectedProfile = target }
                 self.refreshNow()
                 self.refreshStatusAsync(for: target)
             } catch {
@@ -1193,7 +1232,7 @@ final class AppStore: ObservableObject {
         alert.alertStyle = .warning
         alert.messageText = "Uninstall Chrome Kernel?"
         let verLabel = kernelStatus.installedVersion.map { "v\($0) " } ?? ""
-        alert.informativeText = "Running StealthBrowser profiles will be stopped and the downloaded Chrome \(verLabel)engine (~755 MB) will be removed. Your profiles, cookies, vault credentials, and passkeys are preserved."
+        alert.informativeText = "Running Stealth Pilot profiles will be stopped and the downloaded Chrome \(verLabel)engine (~755 MB) will be removed. Your profiles, cookies, vault credentials, and passkeys are preserved."
         alert.addButton(withTitle: "Uninstall Kernel")
         alert.addButton(withTitle: "Cancel")
 

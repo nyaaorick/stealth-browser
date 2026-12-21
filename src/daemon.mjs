@@ -12,6 +12,7 @@
 //   * One daemon serves exactly one profile: credentials (vault/passkeys), geo state and Chrome
 //     data all come from that profile's directory. Mutating commands run through a serial queue.
 
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
@@ -143,7 +144,7 @@ function notifyHumanInputNeeded(profileName, stage, domain) {
       'osascript',
       [
         '-e', 'on run argv',
-        '-e', 'display notification (item 1 of argv) with title "StealthBrowser"',
+        '-e', 'display notification (item 1 of argv) with title "Stealth Pilot"',
         '-e', 'end run',
         '--',
         msg,
@@ -270,6 +271,7 @@ const subscribers = new Set();
 const activeRequests = new Map();
 const recentActivity = [];
 let takeoverActive = false;
+let virtualControl = null;
 let lastCaller = null;
 let reqSeq = 1;
 let mutationQueue = Promise.resolve();
@@ -840,6 +842,7 @@ async function ensureBrowser(launchOverrides = {}) {
       tabManager.detachContext();
       ctx = null;
       activePage = null;
+      virtualControl = null;
       takeoverActive = false;
       currentGeo = null;
       launchTimezoneId = null;
@@ -860,6 +863,21 @@ async function ensureBrowser(launchOverrides = {}) {
   });
 
   return launchingPromise;
+}
+
+// Chrome owns tab changes during manual control. Resume on the tab the user left visible.
+async function syncNativeTab() {
+  const pages = getLivePages();
+  if (pages.length < 2) return;
+  const visible = await Promise.race([
+    Promise.all(pages.map(async page => {
+      const shown = await page.evaluate(() => document.visibilityState === 'visible').catch(() => false);
+      return shown ? page : null;
+    })),
+    new Promise(resolve => setTimeout(() => resolve([]), 500)),
+  ]);
+  const shown = visible.filter(page => page && !page.isClosed());
+  if (shown.length === 1) tabManager.setActivePage(shown[0]);
 }
 
 async function ensureActivePage() {
@@ -1149,6 +1167,12 @@ async function handleCommand(cmd, params = {}, callerMeta = null) {
   }
 
   const isReadOnlyGeo = cmd === 'geo' && (params.action || 'status') === 'status';
+  if (virtualControl && cmd === 'show' && params.token !== virtualControl) {
+    throw new Error('Use Show on Desktop in the active Take Over window.');
+  }
+  if (virtualControl && (MUTATING_COMMANDS.has(cmd) || cmd === 'open-external') && cmd !== 'stop' && !isReadOnlyGeo) {
+    throw new Error('Human takeover is active. Release control before running Agent actions.');
+  }
   if (takeoverActive && MUTATING_COMMANDS.has(cmd) && !isReadOnlyGeo && params.force !== true) {
     throw new Error(
       `Profile "${config.profileName}" is under manual human takeover; run "sb hide" (or pass --force) before "${cmd}".`,
@@ -1217,11 +1241,27 @@ async function handleCommand(cmd, params = {}, callerMeta = null) {
       };
     }
 
+    case 'takeover': {
+      if (virtualControl || takeoverActive) throw new Error('Already under human takeover.');
+      if ([...activeRequests.values()].some(r => r.cmd === 'passkey-enroll')) {
+        throw new Error('Wait for passkey enrollment to finish.');
+      }
+      const page = await ensureActivePage();
+      if (!ctx.__stealth.vdisplay || ctx.__stealth.windowVisible) throw new Error('Virtual display required.');
+      await page.bringToFront();
+      virtualControl = randomUUID();
+      takeoverActive = true;
+      pauseIdleTimer();
+      broadcastEvent('takeover.changed', { takeoverActive: true, windowVisible: false, caller: callerMeta });
+      return { token: virtualControl };
+    }
+
     case 'show': {
       await ensureBrowser();
       const page = await ensureActivePage();
       const { showBrowserWindow } = await loadBrowserModule();
       const res = await showBrowserWindow(ctx, { ...params, page });
+      virtualControl = null;
       takeoverActive = true;
       pauseIdleTimer();
       broadcastEvent('takeover.changed', {
@@ -1238,12 +1278,21 @@ async function handleCommand(cmd, params = {}, callerMeta = null) {
         browserExe: ctx.__stealth?.binary ?? null,
         browserGeneration: ctx.__stealth?.generation ?? null,
       });
-      return { profileName: config.profileName, takeoverActive: true, ...res };
+      return { profileName: config.profileName, takeoverActive: true, browserPid: ctx.__stealth?.pid, ...res };
     }
 
     case 'hide': {
+      if (virtualControl) {
+        await syncNativeTab();
+        virtualControl = null;
+        takeoverActive = false;
+        resetIdleTimer();
+        broadcastEvent('takeover.changed', { takeoverActive: false, windowVisible: false, caller: callerMeta });
+        return { takeoverActive: false, visible: false };
+      }
       await ensureBrowser();
       await ensureActivePage();
+      await syncNativeTab();
       const { hideBrowserWindow } = await loadBrowserModule();
       const res = await hideBrowserWindow(ctx);
       takeoverActive = false;
@@ -1738,7 +1787,7 @@ async function executeTrackedCommand(req) {
   broadcastEvent('activity.start', activeEntry);
 
   try {
-    const data = MUTATING_COMMANDS.has(cmd) && !UNQUEUED_MUTATIONS.has(cmd)
+    const data = (MUTATING_COMMANDS.has(cmd) || ['show','hide','takeover','open-external'].includes(cmd)) && !UNQUEUED_MUTATIONS.has(cmd)
       ? await runSerialized(() => handleCommand(cmd, params, callerMeta))
       : await handleCommand(cmd, params, callerMeta);
     const finished = Date.now();

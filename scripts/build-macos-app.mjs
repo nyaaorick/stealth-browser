@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// scripts/build-macos-app.mjs — Stage and compile StealthBrowser.app (arm64 macOS).
+// scripts/build-macos-app.mjs — Stage and compile Stealth Pilot.app (arm64 macOS).
 // Combines Swift menu-bar + ScreenCaptureKit monitor shell, native `sb` CLI launcher,
 // embedded arm64 Node, `vdisplay` CGVirtualDisplay helper, allowlisted JS runtime,
 // and pinned Resources/kernel-lock.json (Chrome kernel is fetched & verified on-demand outside the bundle).
@@ -33,7 +33,7 @@ function removeBundleCleanly(targetDir) {
 
 async function main() {
   if (process.platform !== 'darwin' || process.arch !== 'arm64') {
-    throw new Error(`StealthBrowser.app build requires darwin/arm64 (got ${process.platform}/${process.arch})`);
+    throw new Error(`Stealth Pilot.app build requires darwin/arm64 (got ${process.platform}/${process.arch})`);
   }
 
   const pkg = JSON.parse(fs.readFileSync(path.join(PKG_ROOT, 'package.json'), 'utf8'));
@@ -51,7 +51,7 @@ async function main() {
   }
 
   const distDir = path.join(PKG_ROOT, 'dist');
-  const appDir = path.join(distDir, 'StealthBrowser.app');
+  const appDir = path.join(distDir, 'Stealth Pilot.app');
   const contentsDir = path.join(appDir, 'Contents');
   const macosDir = path.join(contentsDir, 'MacOS');
   const helpersDir = path.join(contentsDir, 'Helpers');

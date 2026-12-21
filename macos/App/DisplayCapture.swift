@@ -71,9 +71,9 @@ final class DisplayCaptureManager: NSObject, ObservableObject, SCStreamOutput, S
         browserExe: String? = nil,
         generation: Int?,
         shouldStream: Bool,
-        takeoverActive: Bool
+        desktopVisible: Bool
     ) {
-        guard shouldStream, !takeoverActive, let browserPid, browserPid > 0,
+        guard shouldStream, !desktopVisible, let browserPid, browserPid > 0,
               let targetId = displayId, targetId > 0 else {
             stopCapture()
             return
@@ -274,7 +274,7 @@ final class DisplayCaptureManager: NSObject, ObservableObject, SCStreamOutput, S
                 cfg.width = max(320, Int(Double(srcW) * scale))
                 cfg.height = max(200, Int(Double(srcH) * scale))
                 cfg.scalesToFit = true
-                cfg.minimumFrameInterval = CMTime(value: 1, timescale: 15)
+                cfg.minimumFrameInterval = CMTime(value: 1, timescale: 60)
                 cfg.queueDepth = 3
                 cfg.capturesAudio = false
                 cfg.showsCursor = true
@@ -377,7 +377,7 @@ final class DisplayCaptureManager: NSObject, ObservableObject, SCStreamOutput, S
     }
 }
 
-final class PreviewHostNSView: NSView {
+final class PreviewHostNSView: InteractivePreview {
     private weak var manager: DisplayCaptureManager?
     let contentLayer: CALayer = {
         let layer = CALayer()
@@ -397,7 +397,8 @@ final class PreviewHostNSView: NSView {
         self.manager = manager
         super.init(frame: .zero)
 
-        let rootLayer = CALayer()
+        wantsLayer = true
+        guard let rootLayer = layer else { return }
         rootLayer.backgroundColor = NSColor.black.cgColor
         rootLayer.isOpaque = true
         rootLayer.masksToBounds = true
@@ -409,10 +410,6 @@ final class PreviewHostNSView: NSView {
         ]
         rootLayer.addSublayer(contentLayer)
 
-        // Assign layer BEFORE enabling wantsLayer so AppKit treats this as a layer-hosting view.
-        self.layer = rootLayer
-        self.wantsLayer = true
-        self.layerContentsRedrawPolicy = .never
 
         manager.attachHost(self)
         updateLayoutMetrics()
@@ -462,6 +459,7 @@ final class PreviewHostNSView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        if window == nil { deactivate() }
         if window != nil {
             manager?.attachHost(self)
             updateLayoutMetrics()
@@ -471,16 +469,20 @@ final class PreviewHostNSView: NSView {
 
 struct LivePreviewCanvas: NSViewRepresentable {
     let capture: DisplayCaptureManager
+    let profile: ProfileLiveState
+    let control: PreviewControl?
 
     func makeNSView(context: Context) -> PreviewHostNSView {
         PreviewHostNSView(manager: capture)
     }
 
     func updateNSView(_ nsView: PreviewHostNSView, context: Context) {
+        nsView.configure(profile: profile, control: control)
         nsView.updateLayoutMetrics()
     }
 
     static func dismantleNSView(_ nsView: PreviewHostNSView, coordinator: ()) {
+        nsView.deactivate()
         nsView.detach()
     }
 }

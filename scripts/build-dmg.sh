@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # scripts/build-dmg.sh — Build, Developer ID sign, optionally notarize, run mandatory
-# anti-bot/Passkey/Widevine release gates on StealthBrowser.app, then package & sign StealthBrowser.dmg.
+# anti-bot/Passkey/Widevine release gates on Stealth Pilot.app, then package & sign Stealth Pilot.dmg.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-APP="$ROOT_DIR/dist/StealthBrowser.app"
-DMG="$ROOT_DIR/dist/StealthBrowser.dmg"
+APP="$ROOT_DIR/dist/Stealth Pilot.app"
+DMG="$ROOT_DIR/dist/Stealth Pilot.dmg"
 DMG_ROOT="$ROOT_DIR/dist/dmg-root"
 SIGN_IDENTITY="${SB_SIGN_IDENTITY:-Developer ID Application: Pixel Psyche LLC (3K364SBQT3)}"
 NOTARY_PROFILE="${SB_NOTARY_PROFILE:-}"
@@ -39,7 +39,7 @@ while [[ $# -gt 0 ]]; do
     -h|--help)
       cat <<'EOF'
 Usage: scripts/build-dmg.sh [options]
-  --notarize [profile]   Notarize & staple StealthBrowser.app and StealthBrowser.dmg
+  --notarize [profile]   Notarize & staple Stealth Pilot.app and Stealth Pilot.dmg
   --full-gate            Run full remote + local --fingerprint --strict gate (default)
   --local-only           Run only local --fingerprint --local --strict gate
   --skip-gate            Skip pre-DMG doctor/fingerprint gate
@@ -67,15 +67,15 @@ clean_dmg_root() {
   fi
 }
 
-echo "=== Step 1: Build StealthBrowser.app ==="
+echo "=== Step 1: Build Stealth Pilot.app ==="
 node "$ROOT_DIR/scripts/build-macos-app.mjs"
 
-echo "=== Step 2: Sign StealthBrowser.app ==="
+echo "=== Step 2: Sign Stealth Pilot.app ==="
 bash "$ROOT_DIR/scripts/sign-macos.sh" "$APP"
 
 if [[ -n "$NOTARY_PROFILE" ]]; then
-  echo "=== Step 3: Notarize & Staple StealthBrowser.app ==="
-  APP_ZIP="$ROOT_DIR/dist/StealthBrowser.zip"
+  echo "=== Step 3: Notarize & Staple Stealth Pilot.app ==="
+  APP_ZIP="$ROOT_DIR/dist/Stealth Pilot.zip"
   rm -f "$APP_ZIP"
   ditto -c -k --keepParent "$APP" "$APP_ZIP"
   xcrun notarytool submit "$APP_ZIP" --keychain-profile "$NOTARY_PROFILE" --wait
@@ -115,15 +115,15 @@ else
   echo "⚠️  Skipping pre-DMG gate (--skip-gate)"
 fi
 
-echo "=== Step 5: Package & Sign StealthBrowser.dmg ==="
+echo "=== Step 5: Package & Sign Stealth Pilot.dmg ==="
 clean_dmg_root
 rm -f "$DMG"
 mkdir -p "$DMG_ROOT"
-ditto "$APP" "$DMG_ROOT/StealthBrowser.app"
+ditto "$APP" "$DMG_ROOT/Stealth Pilot.app"
 ln -s /Applications "$DMG_ROOT/Applications"
 
 hdiutil create \
-  -volname StealthBrowser \
+  -volname "Stealth Pilot" \
   -srcfolder "$DMG_ROOT" \
   -ov \
   -format UDZO \
@@ -136,7 +136,7 @@ codesign --verify --verbose=4 "$DMG"
 clean_dmg_root
 
 if [[ -n "$NOTARY_PROFILE" ]]; then
-  echo "=== Step 6: Notarize & Staple StealthBrowser.dmg ==="
+  echo "=== Step 6: Notarize & Staple Stealth Pilot.dmg ==="
   xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait
   xcrun stapler staple "$DMG"
   xcrun stapler validate "$DMG"

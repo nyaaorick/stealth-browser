@@ -310,6 +310,7 @@ test('applyManagedPreferences backs up corrupt JSON before throwing and preserve
 
   // Existing profile preserves webauthn.touchid.metadata_secret & Crashed exit_type
   seededPrefs.webauthn = { touchid: { metadata_secret: 'keep-me-intact' } };
+  seededPrefs.intl = { accept_languages: 'zh-CN,zh', selected_languages: 'zh-CN,zh' };
   seededPrefs.profile.exit_type = 'Crashed';
   fs.writeFileSync(path.join(freshDir, 'Default', 'Preferences'), JSON.stringify(seededPrefs));
 
@@ -318,6 +319,8 @@ test('applyManagedPreferences backs up corrupt JSON before throwing and preserve
 
   applyManagedPreferences(freshDir, { downloadDir: dlDir, themeColor: null });
   const updatedPrefs = JSON.parse(fs.readFileSync(path.join(freshDir, 'Default', 'Preferences'), 'utf8'));
+  assert.equal(updatedPrefs.intl.accept_languages, 'en-US,en');
+  assert.equal(updatedPrefs.intl.selected_languages, 'en-US,en');
   assert.equal(updatedPrefs.webauthn?.touchid?.metadata_secret, 'keep-me-intact');
   assert.equal(updatedPrefs.profile?.exit_type, 'Crashed');
   assert.equal(updatedPrefs.browser?.theme, undefined);

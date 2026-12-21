@@ -5,7 +5,7 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleDisplayName</key>
-    <string>StealthBrowser</string>
+    <string>Stealth Pilot</string>
     <key>CFBundleExecutable</key>
     <string>StealthBrowser</string>
     <key>CFBundleIconFile</key>
@@ -15,7 +15,7 @@
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>StealthBrowser</string>
+    <string>Stealth Pilot</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -29,7 +29,11 @@
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSScreenCaptureUsageDescription</key>
-    <string>StealthBrowser uses ScreenCaptureKit to stream the offscreen virtual display into its monitor window without attaching debuggers to web pages.</string>
+    <string>Stealth Pilot uses ScreenCaptureKit to stream the offscreen virtual display into its monitor window without attaching debuggers to web pages.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Stealth Pilot needs microphone access so websites opened in its managed Chrome browser can use your microphone when you allow them.</string>
+    <key>NSCameraUsageDescription</key>
+    <string>Stealth Pilot needs camera access so websites opened in its managed Chrome browser can use your camera when you allow them.</string>
     <key>CFBundleURLTypes</key>
     <array>
         <dict>

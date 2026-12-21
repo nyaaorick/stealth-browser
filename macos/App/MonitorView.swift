@@ -38,14 +38,16 @@ struct MonitorView: View {
         if let profile, profile.browserRunning {
             return ("Idle", nil, "\(profile.tabsCount) open tab(s)", false)
         }
-        return ("Sleeping", nil, "0 RAM (lazy-start)", false)
+        return ("Sleeping", nil, "Starts on demand", false)
     }
 
     var body: some View {
         VStack(spacing: 10) {
-            headerBar
-            kernelStatusBar
-            callerBanner
+            if store.control == nil {
+                headerBar
+                kernelStatusBar
+                callerBanner
+            }
             previewViewport
             actionBar
             if let err = store.lastError, !err.isEmpty {
@@ -54,10 +56,10 @@ struct MonitorView: View {
             if let notice = store.lastNotice {
                 banner(notice, isError: false)
             }
-            activitySection
+            if store.control == nil { activitySection }
         }
         .padding(12)
-        .frame(minWidth: 520, idealWidth: 560, maxWidth: .infinity, minHeight: 560)
+        .frame(minWidth: 520, idealWidth: 560, maxWidth: .infinity, minHeight: store.control == nil ? 560 : 420)
         .background(Color(nsColor: .windowBackgroundColor))
         .onChange(of: store.selectedProfile) { _ in syncCapture() }
         .onChange(of: store.isMonitoringVisible) { _ in syncCapture() }
@@ -66,6 +68,7 @@ struct MonitorView: View {
         .onChange(of: profile?.browserPid) { _ in syncCapture() }
         .onChange(of: profile?.browserExe) { _ in syncCapture() }
         .onChange(of: profile?.browserGeneration) { _ in syncCapture() }
+        .onChange(of: profile?.windowVisible) { _ in syncCapture() }
         .onChange(of: profile?.takeoverActive) { _ in syncCapture() }
         .onChange(of: profile?.browserRunning) { _ in syncCapture() }
         .onAppear { syncCapture() }
@@ -90,7 +93,7 @@ struct MonitorView: View {
                 HStack(spacing: 6) {
                     ForEach(store.profiles) { p in
                         Button {
-                            store.selectedProfile = p.name
+                            if store.control == nil { store.selectedProfile = p.name }
                         } label: {
                             HStack(spacing: 5) {
                                 Circle()
@@ -99,9 +102,9 @@ struct MonitorView: View {
                                 VStack(alignment: .leading, spacing: 1) {
                                     HStack(spacing: 4) {
                                         Text(p.name)
-                                            .font(.system(size: 12, weight: p.name == store.selectedProfile ? .semibold : .regular))
+                                            .font(.callout.weight(p.name == store.selectedProfile ? .semibold : .regular))
                                         if p.isActiveDefault {
-                                            Text("★").font(.system(size: 9)).foregroundColor(.secondary)
+                                            Image(systemName: "star.fill").font(.caption2).foregroundStyle(.secondary)
                                         }
                                     }
                                     if let summary = p.geo?.summaryText {
@@ -116,44 +119,30 @@ struct MonitorView: View {
                             }
                             .padding(.horizontal, 9)
                             .padding(.vertical, 4)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6)
-                                    .fill(p.name == store.selectedProfile ? Color.accentColor.opacity(0.22) : Color.primary.opacity(0.06))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6)
-                                    .stroke(p.name == store.selectedProfile ? Color.accentColor.opacity(0.6) : Color.clear, lineWidth: 1)
-                            )
+                            .background(p.name == store.selectedProfile ? Color.accentColor.opacity(0.16) : .clear,
+                                        in: RoundedRectangle(cornerRadius: 7))
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .disabled(store.control != nil && store.control?.name != p.name)
                         .contextMenu { profileActions(p) }
+                        .help("Right-click for profile actions")
+                        .accessibilityAddTraits(p.name == store.selectedProfile ? .isSelected : [])
                     }
                 }
             }
             .fixedSize(horizontal: false, vertical: true)
 
             Button { editor = .create } label: {
-                Image(systemName: "plus")
+                Image(systemName: "plus").frame(width: 18, height: 18)
             }
             .disabled(store.busyAction != nil)
+            .disabled(store.control != nil)
             .help("Create Profile")
 
-            if let profile {
-                Menu { profileActions(profile) } label: {
-                    Image(systemName: "ellipsis")
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .help("Actions for \(profile.name)")
-            }
-
-            Button(action: onTogglePin) {
-                Image(systemName: store.isPinnedWindow ? "pin.slash.fill" : "pin")
-                    .font(.system(size: 12, weight: .medium))
-                    .frame(width: 26, height: 24)
-            }
-            .buttonStyle(.bordered)
-            .help(store.isPinnedWindow ? "Return to Menu Bar Popover" : "Pin as Floating Monitor Window")
+            PinButton(pinned: isFloatingHost, action: onTogglePin)
+                .frame(width: 32, height: 28)
+                .disabled(store.control != nil)
 
             Menu {
                 Button(store.cliInstalled ? "Re-link sb CLI (/usr/local/bin/sb)" : "Install sb CLI (/usr/local/bin/sb)") {
@@ -183,9 +172,10 @@ struct MonitorView: View {
                 Button("Stop All Browsers (0 RAM)") {
                     store.stopAll()
                 }
-                Button("Quit StealthBrowser") {
+                Button("Quit Stealth Pilot") {
                     NSApp.terminate(nil)
                 }
+                .disabled(store.control != nil)
             } label: {
                 Image(systemName: "gearshape")
                     .font(.system(size: 12))
@@ -349,23 +339,23 @@ struct MonitorView: View {
         .padding(.vertical, 7)
         .background(
             RoundedRectangle(cornerRadius: 8)
-                .fill(callerAccentColor.opacity(info.isLive ? 0.14 : 0.06))
+                .fill(info.isLive ? callerAccentColor.opacity(0.10) : Color(nsColor: .controlBackgroundColor))
         )
     }
 
     private var previewViewport: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 10)
-                .fill(Color.black.opacity(0.92))
+                .fill(Color(nsColor: .textBackgroundColor))
 
             if let profile, profile.browserRunning {
-                if profile.takeoverActive {
+                if profile.windowVisible {
                     placeholderView(
                         icon: "hand.raised.fill",
                         title: "Browser Window on Main Screen",
                         subtitle: "Automation paused for manual login, 2FA, or QR Passkey.",
-                        buttonTitle: "Return Offscreen (Hide)",
-                        action: { store.toggleShowHide(profileName: profile.name) }
+                        buttonTitle: "Release",
+                        action: { store.toggleControl(profile) }
                     )
                 } else if capture.state == .permissionRequired {
                     placeholderView(
@@ -377,7 +367,7 @@ struct MonitorView: View {
                     )
                 } else if capture.state == .streaming {
                     if isActiveHost {
-                        LivePreviewCanvas(capture: capture)
+                        LivePreviewCanvas(capture: capture, profile: profile, control: store.control)
                             .clipShape(RoundedRectangle(cornerRadius: 10))
                     }
                 } else if case .failed(let msg) = capture.state {
@@ -419,8 +409,8 @@ struct MonitorView: View {
             } else {
                 placeholderView(
                     icon: "moon.zzz.fill",
-                    title: "Profile Sleeping (0 RAM)",
-                    subtitle: "Waiting for an Agent CLI command (`sb open ...`) or manual wake.",
+                    title: "Profile Sleeping",
+                    subtitle: "Wake this profile here or open a page with the sb command.",
                     buttonTitle: "Wake Browser",
                     action: {
                         if let name = profile?.name {
@@ -430,10 +420,11 @@ struct MonitorView: View {
                 )
             }
         }
-        .aspectRatio(16.0 / 10.0, contentMode: .fit)
+        .aspectRatio((profile?.vdisplay?.width ?? 1440) / max(1, profile?.vdisplay?.height ?? 900), contentMode: .fit)
         .overlay(
             RoundedRectangle(cornerRadius: 10)
                 .stroke(viewportBorderColor, lineWidth: activeReq != nil || (profile?.takeoverActive == true) ? 2 : 1)
+                .allowsHitTesting(false)
         )
     }
 
@@ -444,10 +435,10 @@ struct MonitorView: View {
                 .foregroundColor(.secondary)
             Text(title)
                 .font(.system(size: 13, weight: .semibold))
-                .foregroundColor(.white)
+                .foregroundStyle(.primary)
             Text(subtitle)
                 .font(.system(size: 11))
-                .foregroundColor(.gray)
+                .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 340)
             Button(buttonTitle, action: action)
@@ -458,39 +449,32 @@ struct MonitorView: View {
         .padding(16)
     }
 
+    @ViewBuilder
     private var actionBar: some View {
-        HStack(spacing: 8) {
-            Text(profile?.activeUrl ?? (profile?.browserRunning == true ? "about:blank" : "Not running"))
-                .font(.system(size: 11, design: .monospaced))
-                .foregroundColor(.secondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-
-            Spacer()
-
-            if let profile {
-                Button {
-                    store.toggleShowHide(profileName: profile.name)
-                } label: {
-                    Label(
-                        (profile.windowVisible || profile.takeoverActive) ? "Hide" : "Show",
-                        systemImage: (profile.windowVisible || profile.takeoverActive) ? "eye.slash" : "macwindow"
-                    )
+        if let profile {
+            let manual = profile.takeoverActive || profile.windowVisible || store.control != nil
+            HStack(spacing: 10) {
+                Text(store.control != nil ? (store.insideChrome ? "Chrome active · Move to an edge to exit" : "Move into the preview to control Chrome") : (manual ? "You have control" : "Stealth Pilot has control"))
+                    .font(.system(size: 13, weight: .medium))
+                    .padding(.leading, 9)
+                Button(manual ? "Release" : "Show on Desktop") { store.toggleControl(profile) }
+                    .buttonStyle(ControlPillStyle())
+                    .disabled(store.busyAction != nil || (!manual && !profile.browserRunning && !store.kernelStatus.installed))
+                    .help(manual ? "Return control to the Agent" : "Open Chrome on the desktop. Right-click for virtual control.")
+            }
+            .padding(6)
+            .background(.regularMaterial, in: Capsule())
+            .overlay(Capsule().strokeBorder(.primary.opacity(0.07)))
+            .shadow(color: .black.opacity(0.08), radius: 7, y: 2)
+            .contextMenu {
+                if !manual {
+                    Button("Take Over on Virtual Display") { store.toggleControl(profile, virtual: true) }
+                        .disabled(store.busyAction != nil)
+                } else if store.control != nil {
+                    Button("Show on Desktop") { store.toggleControl(profile, desktop: true) }
+                        .disabled(store.busyAction != nil)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint((profile.windowVisible || profile.takeoverActive) ? .orange : .accentColor)
-                .controlSize(.small)
-                .disabled(store.busyAction != nil || (!profile.browserRunning && !store.kernelStatus.installed))
             }
-
-            Button {
-                store.stopAll()
-            } label: {
-                Label("Stop All", systemImage: "stop.circle")
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .disabled(store.busyAction != nil || !store.profiles.contains(where: { $0.running }))
         }
     }
 
@@ -584,7 +568,7 @@ struct MonitorView: View {
             }
         }
         .padding(8)
-        .background(Color.primary.opacity(0.04))
+        .background(Color(nsColor: .controlBackgroundColor))
         .cornerRadius(8)
     }
 
@@ -598,13 +582,13 @@ struct MonitorView: View {
             browserExe: p?.browserExe,
             generation: p?.browserGeneration,
             shouldStream: store.isMonitoringVisible && (p?.browserRunning == true),
-            takeoverActive: p?.takeoverActive ?? false
+            desktopVisible: p?.windowVisible ?? false
         )
     }
 
     private func dotColor(for p: ProfileLiveState) -> Color {
         if p.takeoverActive { return .orange }
-        if p.mode == "working" || !p.activeRequests.isEmpty { return .cyan }
+        if p.mode == "working" || !p.activeRequests.isEmpty { return .accentColor }
         if p.browserRunning { return .green }
         return .gray
     }
@@ -618,20 +602,20 @@ struct MonitorView: View {
 
     private var callerAccentColor: Color {
         if profile?.takeoverActive == true { return .orange }
-        if activeReq != nil { return .cyan }
+        if activeReq != nil { return .accentColor }
         if profile?.browserRunning == true { return .green }
         return .secondary
     }
 
     private var viewportBorderColor: Color {
         if profile?.takeoverActive == true { return .orange.opacity(0.8) }
-        if activeReq != nil { return .cyan.opacity(0.85) }
-        return Color.primary.opacity(0.15)
+        if activeReq != nil { return .accentColor.opacity(0.85) }
+        return Color(nsColor: .separatorColor)
     }
 
     private var kernelBannerBackground: Color {
         if store.kernelProgress != nil { return Color.accentColor.opacity(0.10) }
-        return store.kernelStatus.installed ? Color.primary.opacity(0.05) : Color.orange.opacity(0.12)
+        return store.kernelStatus.installed ? Color(nsColor: .controlBackgroundColor) : Color.orange.opacity(0.12)
     }
 
     private func kernelSourceLabel(_ raw: String?) -> String {
@@ -681,5 +665,41 @@ struct MonitorView: View {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"
         return f.string(from: date)
+    }
+}
+
+// A floating utility panel may be visible while another app is key.
+private struct PinButton: NSViewRepresentable {
+    let pinned: Bool
+    let action: () -> Void
+
+    func makeNSView(context: Context) -> PinButtonControl {
+        let button = PinButtonControl()
+        button.bezelStyle = .rounded
+        button.imagePosition = .imageOnly
+        button.target = button
+        button.action = #selector(PinButtonControl.togglePin)
+        return button
+    }
+
+    func updateNSView(_ button: PinButtonControl, context: Context) {
+        button.apply(pinned: pinned, enabled: context.environment.isEnabled)
+        button.onClick = action
+    }
+}
+
+private struct ControlPillStyle: ButtonStyle {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.isEnabled) private var enabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(scheme == .dark ? Color.black : .white)
+            .padding(.horizontal, 12)
+            .frame(height: 30)
+            .background(scheme == .dark ? Color.white : .black, in: Capsule())
+            .contentShape(Capsule())
+            .opacity(enabled ? (configuration.isPressed ? 0.65 : 1) : 0.45)
     }
 }

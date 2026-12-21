@@ -119,6 +119,56 @@ static BOOL parsePositivePid(const char *s, pid_t *outPid) {
     return YES;
 }
 
+static BOOL displayMatchesTargetMode(CGDirectDisplayID displayId, unsigned int logicalWidth, unsigned int logicalHeight, unsigned int scale) {
+    CGDisplayModeRef activeMode = CGDisplayCopyDisplayMode(displayId);
+    if (!activeMode) return NO;
+    size_t lw = CGDisplayModeGetWidth(activeMode);
+    size_t lh = CGDisplayModeGetHeight(activeMode);
+    size_t pw = CGDisplayModeGetPixelWidth(activeMode);
+    size_t ph = CGDisplayModeGetPixelHeight(activeMode);
+    CGDisplayModeRelease(activeMode);
+    return lw == (size_t)logicalWidth
+        && lh == (size_t)logicalHeight
+        && pw == (size_t)logicalWidth * scale
+        && ph == (size_t)logicalHeight * scale;
+}
+
+static void ensureTargetDisplayMode(CGDirectDisplayID displayId, unsigned int logicalWidth, unsigned int logicalHeight, unsigned int scale) {
+    if (displayMatchesTargetMode(displayId, logicalWidth, logicalHeight, scale)) return;
+
+    NSDictionary *modeOpts = @{ (__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES };
+    CFArrayRef allModes = CGDisplayCopyAllDisplayModes(displayId, (__bridge CFDictionaryRef)modeOpts);
+    if (!allModes) return;
+
+    CFIndex count = CFArrayGetCount(allModes);
+    CGDisplayModeRef bestMode = NULL;
+    for (CFIndex idx = 0; idx < count; idx++) {
+        CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(allModes, idx);
+        size_t lw = CGDisplayModeGetWidth(m);
+        size_t lh = CGDisplayModeGetHeight(m);
+        size_t pw = CGDisplayModeGetPixelWidth(m);
+        size_t ph = CGDisplayModeGetPixelHeight(m);
+        if (lw == logicalWidth && lh == logicalHeight) {
+            if (pw == (size_t)logicalWidth * scale && ph == (size_t)logicalHeight * scale) {
+                bestMode = m;
+                break;
+            }
+            if (!bestMode) bestMode = m;
+        }
+    }
+    if (bestMode) {
+        CGDisplaySetDisplayMode(displayId, bestMode, NULL);
+    }
+    CFRelease(allModes);
+}
+
+static BOOL isDisplayWideGamut(CGDirectDisplayID displayId) {
+    CGColorSpaceRef displaySpace = CGDisplayCopyColorSpace(displayId);
+    BOOL wideGamut = (displaySpace && CGColorSpaceIsWideGamutRGB(displaySpace)) ? YES : NO;
+    if (displaySpace) CGColorSpaceRelease(displaySpace);
+    return wideGamut;
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         unsigned int logicalWidth = 1440;
@@ -197,11 +247,13 @@ int main(int argc, const char *argv[]) {
         desc.vendorID = 0x3456;
         desc.serialNum = serialNum;
         // Display P3 (D65) chromaticity coordinates so WindowServer exposes wide-gamut P3.
+        BOOL requestedWideGamut = NO;
         if ([desc respondsToSelector:@selector(setRedPrimary:)]) {
             desc.redPrimary = CGPointMake(0.680, 0.320);
             desc.greenPrimary = CGPointMake(0.265, 0.690);
             desc.bluePrimary = CGPointMake(0.150, 0.060);
             desc.whitePoint = CGPointMake(0.3127, 0.3290);
+            requestedWideGamut = YES;
         }
         desc.terminationHandler = ^(id disp, id err) {
             (void)disp;
@@ -227,30 +279,26 @@ int main(int argc, const char *argv[]) {
             return 4;
         }
 
-        // Explicitly select the exact logical resolution (with HiDPI pixel doubling when scale > 1).
-        NSDictionary *modeOpts = @{ (__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES };
-        CFArrayRef allModes = CGDisplayCopyAllDisplayModes(display.displayID, (__bridge CFDictionaryRef)modeOpts);
-        if (allModes) {
-            CFIndex count = CFArrayGetCount(allModes);
-            CGDisplayModeRef bestMode = NULL;
-            for (CFIndex idx = 0; idx < count; idx++) {
-                CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(allModes, idx);
-                size_t lw = CGDisplayModeGetWidth(m);
-                size_t lh = CGDisplayModeGetHeight(m);
-                size_t pw = CGDisplayModeGetPixelWidth(m);
-                size_t ph = CGDisplayModeGetPixelHeight(m);
-                if (lw == logicalWidth && lh == logicalHeight) {
-                    if (pw == logicalWidth * scale && ph == logicalHeight * scale) {
-                        bestMode = m;
-                        break;
-                    }
-                    if (!bestMode) bestMode = m;
+        ensureTargetDisplayMode(display.displayID, logicalWidth, logicalHeight, scale);
+
+        // WindowServer's CGXVirtualDisplayApply waits ~50ms for colorsync.displayservices to return
+        // the display's P3 ICC profile; a late reply leaves the display stuck on kCGColorSpaceSRGB.
+        // Applying a distinct settings toggle forces a fresh CGXVirtualDisplayApply + ColorSync XPC
+        // round-trip in-place on the same displayID without destroying the virtual display.
+        if (requestedWideGamut && !isDisplayWideGamut(display.displayID)) {
+            CGVirtualDisplaySettings *altSettings = [[settingsCls alloc] init];
+            altSettings.hiDPI = settings.hiDPI ? 0 : 1;
+            altSettings.modes = @[ mode ];
+            for (int retry = 0; retry < 5; retry++) {
+                if (retry > 0) usleep(50000);
+                (void)[display applySettings:altSettings];
+                if (![display applySettings:settings]) {
+                    fprintf(stderr, "{\"ok\":false,\"error\":\"Failed to apply CGVirtualDisplaySettings\"}\n");
+                    return 4;
                 }
+                ensureTargetDisplayMode(display.displayID, logicalWidth, logicalHeight, scale);
+                if (isDisplayWideGamut(display.displayID)) break;
             }
-            if (bestMode) {
-                CGDisplaySetDisplayMode(display.displayID, bestMode, NULL);
-            }
-            CFRelease(allModes);
         }
 
         gDisplay = display;

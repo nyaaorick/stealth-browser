@@ -160,6 +160,7 @@ test('2-tier low-RAM tabs cap 10 pages, restore scroll/session/drafts, protect d
     TMPDIR: process.env.TMPDIR || os.tmpdir(),
     SB_HOME: tmpHome,
     SB_SOCKET_DIR: tmpSock,
+    SB_VDISPLAY_SIZE: process.env.SB_VDISPLAY_SIZE || "",
   };
 
   t.after(async () => {

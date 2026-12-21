@@ -1,6 +1,6 @@
 {
   "name": "stealth-browser",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
   "type": "module",
   "description": "Lightweight isolated CLI browser with genuine Google Chrome kernel, macOS virtual-display background headed mode, Keychain-backed Passkeys, and lazy auto-sleep daemon.",
@@ -31,7 +31,7 @@
     "sync-chrome:check": "node scripts/sync-chrome-kernel.mjs --check",
     "doctor": "node bin/cli.mjs doctor",
     "fingerprint": "node bin/cli.mjs doctor --fingerprint",
-    "test": "node --test --test-concurrency=1 tests/engine-isolation.test.mjs tests/auth-login.test.mjs tests/low-ram-tabs.test.mjs tests/kernel-fetch.test.mjs tests/profile-isolation.test.mjs tests/geo.test.mjs tests/coordinator.test.mjs tests/multi-profile-live.test.mjs",
+    "test": "node --test --test-concurrency=1 tests/engine-isolation.test.mjs tests/auth-login.test.mjs tests/low-ram-tabs.test.mjs tests/kernel-fetch.test.mjs tests/profile-isolation.test.mjs tests/geo.test.mjs tests/coordinator.test.mjs tests/monitor-window.test.mjs tests/multi-profile-live.test.mjs",
     "build:app": "node scripts/build-macos-app.mjs",
     "sign:app": "bash scripts/sign-macos.sh",
     "build:dmg": "bash scripts/build-dmg.sh"
