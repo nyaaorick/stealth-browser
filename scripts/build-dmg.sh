@@ -22,7 +22,15 @@ while [[ $# -gt 0 ]]; do
         NOTARY_PROFILE="$2"
         shift 2
       else
-        NOTARY_PROFILE="StealthBrowser-Notary"
+        if [[ -z "$NOTARY_PROFILE" ]]; then
+          if xcrun notarytool history --keychain-profile "StealthBrowser-Notary" >/dev/null 2>&1; then
+            NOTARY_PROFILE="StealthBrowser-Notary"
+          elif xcrun notarytool history --keychain-profile "macdrive-notary" >/dev/null 2>&1; then
+            NOTARY_PROFILE="macdrive-notary"
+          else
+            NOTARY_PROFILE="StealthBrowser-Notary"
+          fi
+        fi
         shift
       fi
       ;;

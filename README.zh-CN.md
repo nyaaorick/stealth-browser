@@ -66,7 +66,7 @@ sb stop          # 保存标签页并彻底退出至 0 MB 内存
 2. 将 **`Stealth Pilot.app`** 拖入 `/Applications` 并启动菜单栏图标。
 3. 点击右上角 **齿轮菜单** → **Install sb CLI** 安装 `/usr/local/bin/sb`。
 
-> **提示：** `Stealth Pilot.app` 使用 Developer ID（`3K364SBQT3`）、Hardened Runtime、Sparkle Ed25519 更新验签，并支持 Apple 官方公证（`scripts/build-dmg.sh --notarize`）。若下载了早期未公证版本（如 `v2.1.0`），首次打开前运行一次 `xattr -dr com.apple.quarantine "/Applications/Stealth Pilot.app"` 即可。
+> **提示：** `Stealth Pilot.app` 与安装包均已使用 Developer ID（`3K364SBQT3`）与 Hardened Runtime 签名，并通过 Apple 官方公证与 Stapled 票据封装（Gatekeeper 开箱即用，无需手动移除隔离属性），同时内置 Sparkle Ed25519 更新验签。
 
 ### 方式三：源码构建与开发
 

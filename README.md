@@ -66,7 +66,7 @@ sb stop          # checkpoint tabs and exit to 0 MB RAM
 2. Drag **`Stealth Pilot.app`** into `/Applications` and launch it from the menu bar.
 3. Click the **Gear** menu → **Install sb CLI** to link `/usr/local/bin/sb`.
 
-> **Note:** `Stealth Pilot.app` is Developer ID signed (`3K364SBQT3`) with Hardened Runtime, Sparkle Ed25519 appcast verification, and notarization support (`scripts/build-dmg.sh --notarize`). If macOS Gatekeeper warns on an earlier unnotarized DMG (such as `v2.1.0`), run `xattr -dr com.apple.quarantine "/Applications/Stealth Pilot.app"` once.
+> **Note:** `Stealth Pilot.app` and the release DMG are Developer ID signed (`3K364SBQT3`) with Hardened Runtime, Apple Notarized & Stapled for Gatekeeper, and Sparkle Ed25519 verified for automatic updates.
 
 ### Option 3: From Source
 

@@ -13,7 +13,23 @@ import { ensureSparkle } from './fetch-sparkle.mjs';
 
 const REPO = 'nyaaorick/stealth-browser';
 const TAP_REPO = 'nyaaorick/homebrew-tap';
-const DEFAULT_NOTARY_PROFILE = 'StealthBrowser-Notary';
+const DEFAULT_NOTARY_PROFILES = ['StealthBrowser-Notary', 'macdrive-notary'];
+
+export function resolveDefaultNotaryProfile() {
+  const envProfile = process.env.SB_NOTARY_PROFILE?.trim();
+  if (envProfile) return envProfile;
+  for (const candidate of DEFAULT_NOTARY_PROFILES) {
+    try {
+      execFileSync('xcrun', ['notarytool', 'history', '--keychain-profile', candidate], {
+        stdio: 'ignore',
+      });
+      return candidate;
+    } catch {
+      // try next candidate
+    }
+  }
+  return DEFAULT_NOTARY_PROFILES[0];
+}
 
 function xmlEscape(str) {
   return String(str)
@@ -110,6 +126,7 @@ export function parseSignUpdateOutput(output) {
 
 function parseArgs(argv) {
   const opts = {
+    notarizeRequested: false,
     notarizeProfile: null,
     skipBuild: false,
     localOnly: false,
@@ -120,12 +137,11 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--notarize') {
+      opts.notarizeRequested = true;
       const next = argv[i + 1];
       if (next && !next.startsWith('--')) {
         opts.notarizeProfile = next;
         i += 1;
-      } else {
-        opts.notarizeProfile = DEFAULT_NOTARY_PROFILE;
       }
     } else if (arg === '--skip-build') {
       opts.skipBuild = true;
@@ -139,7 +155,7 @@ function parseArgs(argv) {
       opts.allowUnnotarized = true;
     } else if (arg === '-h' || arg === '--help') {
       console.log(`Usage: scripts/release-macos.mjs [options]
-  --notarize [profile]   Notarize & staple via xcrun notarytool (default: ${DEFAULT_NOTARY_PROFILE})
+  --notarize [profile]   Notarize & staple via xcrun notarytool (default: ${DEFAULT_NOTARY_PROFILES.join(' / ')})
   --skip-build           Reuse existing dist/Stealth-Pilot-<version>-arm64.dmg
   --local-only           Forward --local-only to scripts/build-dmg.sh
   --skip-gate            Forward --skip-gate to scripts/build-dmg.sh
@@ -149,6 +165,9 @@ function parseArgs(argv) {
     } else {
       throw new Error(`Unknown option: ${arg}`);
     }
+  }
+  if (opts.notarizeRequested && !opts.notarizeProfile) {
+    opts.notarizeProfile = resolveDefaultNotaryProfile();
   }
   return opts;
 }
