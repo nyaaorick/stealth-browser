@@ -7,12 +7,14 @@
 **An agent-first macOS browser engine & menu bar shell — unmodified genuine Google Chrome running on an offscreen virtual display, with ScreenCaptureKit live preview, instant human takeover, and 0 MB idle sleep.**
 
 [![Release](https://img.shields.io/github/v/release/nyaaorick/stealth-browser?style=flat-square&color=FF703D&labelColor=1B2029)](https://github.com/nyaaorick/stealth-browser/releases/latest)
+[![Apple Notarized](https://img.shields.io/badge/Apple-Notarized%20%26%20Stapled-1B2029?style=flat-square&labelColor=1B2029&color=1B2029)](https://github.com/nyaaorick/stealth-browser/releases/latest)
+[![Homebrew Cask](https://img.shields.io/badge/Homebrew-Cask-FF703D?style=flat-square&labelColor=1B2029)](https://github.com/nyaaorick/homebrew-tap)
 [![Platform](https://img.shields.io/badge/macOS-Apple%20Silicon-1B2029?style=flat-square&labelColor=1B2029)](https://github.com/nyaaorick/stealth-browser/releases/latest)
 [![Engine](https://img.shields.io/badge/Engine-Genuine%20Chrome-1B2029?style=flat-square&labelColor=1B2029)](#architecture)
 [![License](https://img.shields.io/badge/License-MIT-1B2029?style=flat-square&labelColor=1B2029)](./LICENSE)
 [![Stars](https://img.shields.io/github/stars/nyaaorick/stealth-browser?style=flat-square&color=1B2029&labelColor=1B2029)](https://github.com/nyaaorick/stealth-browser/stargazers)
 
-[Download macOS DMG](https://github.com/nyaaorick/stealth-browser/releases/latest) · [Website](https://nyaaorick.github.io/stealth-browser/) · [Quick Start](#quick-start) · [Use with AI Agents](#use-with-ai-agents) · [Architecture](#architecture) · [简体中文](./README.zh-CN.md)
+[Download macOS DMG](https://github.com/nyaaorick/stealth-browser/releases/latest) · [Homebrew Cask](https://github.com/nyaaorick/homebrew-tap) · [Website](https://nyaaorick.github.io/stealth-browser/) · [Quick Start](#quick-start) · [Use with AI Agents](#use-with-ai-agents) · [Architecture](#architecture) · [简体中文](./README.zh-CN.md)
 
 <br />
 
