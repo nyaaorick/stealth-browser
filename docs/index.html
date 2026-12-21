@@ -1,0 +1,478 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="text-scale" content="scale" />
+  <title>Stealth Pilot — Agent-first macOS browser engine &amp; menu bar shell</title>
+  <meta name="description" content="Unmodified genuine Google Chrome running on an offscreen macOS virtual display, with ScreenCaptureKit live preview, Touch ID Passkeys, instant human takeover, and 0 MB idle sleep." />
+
+  <!-- Open Graph / Twitter -->
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://nyaaorick.github.io/stealth-browser/" />
+  <meta property="og:title" content="Stealth Pilot — The invisible, native browser for AI agents" />
+  <meta property="og:description" content="Run unmodified Google Chrome on a shared offscreen Retina Display P3 virtual display with ScreenCaptureKit live preview, Touch ID Passkeys, and 0 MB idle sleep." />
+  <meta property="og:image" content="https://nyaaorick.github.io/stealth-browser/assets/social-preview.png" />
+  <meta property="og:image:width" content="1280" />
+  <meta property="og:image:height" content="640" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Stealth Pilot — Agent-first macOS browser engine" />
+  <meta name="twitter:description" content="Unmodified Google Chrome on an offscreen virtual display. ScreenCaptureKit preview, Touch ID Passkeys, 0 MB idle sleep." />
+  <meta name="twitter:image" content="https://nyaaorick.github.io/stealth-browser/assets/social-preview.png" />
+
+  <link rel="icon" type="image/png" href="./assets/icon.png" />
+  <link rel="apple-touch-icon" href="./assets/icon.png" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main" data-i18n="skip">Skip to main content</a>
+
+  <!-- Floating frosted scroll header (Rex-style) -->
+  <header class="sp-nav sp-nav-float" id="floating-nav" aria-label="Floating navigation">
+    <div class="nav-inner">
+      <a class="brand-link" href="#top">
+        <img src="./assets/icon.png" alt="" width="24" height="24" decoding="async" />
+        <span>Stealth Pilot</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary sections">
+        <a href="#architecture" data-i18n="nav.arch">Architecture</a>
+        <a href="#agents" data-i18n="nav.agents">Agents</a>
+        <a href="#compare" data-i18n="nav.compare">Compare</a>
+        <a href="https://github.com/nyaaorick/stealth-browser" target="_blank" rel="noopener noreferrer">
+          <span data-i18n="nav.github">GitHub</span><span aria-hidden="true"> ↗</span>
+        </a>
+        <button type="button" class="lang-toggle" data-lang-toggle aria-label="Switch language">中文</button>
+        <a class="button button-sm button-primary" href="https://github.com/nyaaorick/stealth-browser/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="nav.download">Download</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="sp-home">
+    <!-- Card 1: Masthead Showcase -->
+    <section id="top" class="pane masthead">
+      <div class="masthead-bar">
+        <a class="brand-link" href="#top">
+          <img src="./assets/icon.png" alt="" width="24" height="24" decoding="async" />
+          <span>Stealth Pilot</span>
+        </a>
+        <nav class="nav-links" aria-label="Top navigation">
+          <a href="#architecture" data-i18n="nav.arch">Architecture</a>
+          <a href="#agents" data-i18n="nav.agents">Agents</a>
+          <a href="#compare" data-i18n="nav.compare">Compare</a>
+          <a href="https://github.com/nyaaorick/stealth-browser" target="_blank" rel="noopener noreferrer">
+            <span data-i18n="nav.github">GitHub</span><span aria-hidden="true"> ↗</span>
+          </a>
+          <button type="button" class="lang-toggle" data-lang-toggle aria-label="Switch language">中文</button>
+          <a class="button button-sm button-primary" href="https://github.com/nyaaorick/stealth-browser/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="nav.download">Download</a>
+        </nav>
+      </div>
+
+      <div class="masthead-grid">
+        <div class="masthead-pitch">
+          <img
+            class="hero-mark"
+            src="./assets/icon.png"
+            alt="Stealth Pilot app icon"
+            width="84"
+            height="84"
+            fetchpriority="high"
+            decoding="async"
+          />
+          <h1>
+            <span class="h1-main" data-i18n="hero.titleMain">Meet Stealth Pilot.</span>
+            <span class="h1-muted" data-i18n="hero.titleMuted">The invisible, native browser for AI agents.</span>
+          </h1>
+          <div class="cta-row">
+            <a class="button button-primary button-download" href="https://github.com/nyaaorick/stealth-browser/releases/latest" target="_blank" rel="noopener noreferrer">
+              <span class="btn-label" data-i18n="hero.ctaDownload">Download DMG</span>
+              <span class="btn-glyph" aria-hidden="true">↓</span>
+            </a>
+            <a class="button button-secondary" href="https://github.com/nyaaorick/stealth-browser" target="_blank" rel="noopener noreferrer" data-i18n="hero.ctaGithub">GitHub</a>
+          </div>
+          <p class="masthead-meta" data-i18n="hero.meta">macOS Apple Silicon · Genuine Chrome · 0 MB Idle · MIT</p>
+        </div>
+
+        <!-- Interactive macOS Desktop Showcase -->
+        <div class="masthead-showcase">
+          <div class="mac-desktop" id="desktop-demo" data-mode="virtual">
+            <div class="desktop-menubar" aria-hidden="true">
+              <span class="mb-apple"></span>
+              <span class="mb-app">Stealth Pilot</span>
+              <span class="mb-right">
+                <span class="mb-pill">
+                  <span class="dot-live"></span>
+                  <span>Claude Code</span>
+                </span>
+                <span>Tue 21:40</span>
+              </span>
+            </div>
+
+            <!-- Background desktop editor when in virtual mode, or Chrome window when taken over -->
+            <div class="desktop-workspace">
+              <div class="workspace-editor" aria-hidden="true">
+                <div class="win-chrome">
+                  <span class="win-dots"><i></i><i></i><i></i></span>
+                  <span class="win-title">workspace — claude-code</span>
+                </div>
+                <div class="editor-lines">
+                  <div><span class="tok-dim">$</span> <span class="tok-cmd">sb open https://app.example.com</span></div>
+                  <div><span class="tok-ok">✓</span> <span class="tok-dim">display</span> 1440×900@2x Display P3</div>
+                  <div><span class="tok-ok">✓</span> <span class="tok-dim">profile</span> default ★ (US · Los Angeles)</div>
+                  <div><span class="tok-ok">✓</span> <span class="tok-dim">engine </span> Chrome EQHXZ8M8AV (0 CDP attach)</div>
+                  <div class="editor-status" id="desktop-editor-status">Focus stays cleanly in your workspace.</div>
+                </div>
+              </div>
+
+              <!-- Floating Stealth Pilot Menu Bar Monitor Panel -->
+              <div class="monitor-popover" role="region" aria-label="Interactive Stealth Pilot monitor preview">
+                <div class="mon-profiles">
+                  <span class="mon-pill is-active"><i class="dot-green"></i>default ★ <small>US · LA</small></span>
+                  <span class="mon-pill"><i class="dot-amber"></i>work <small>US · NY</small></span>
+                  <span class="mon-pill"><i class="dot-gray"></i>jp-shop <small>JP · TYO</small></span>
+                </div>
+
+                <div class="mon-caller">
+                  <span class="caller-badge" id="mon-caller-badge">⚡ Claude Code</span>
+                  <span class="caller-cmd" id="mon-caller-cmd">sb snapshot --max-chars 1500</span>
+                  <span class="caller-res">1440×900@2x</span>
+                </div>
+
+                <div class="mon-preview" id="mon-preview-box">
+                  <div class="mon-preview-virtual">
+                    <div class="chrome-mini">
+                      <div class="chrome-mini-bar">
+                        <span><i></i><i></i><i></i></span>
+                        <div class="chrome-mini-url">https://app.example.com/dashboard</div>
+                      </div>
+                      <div class="chrome-mini-body">
+                        <div class="chrome-card-row">
+                          <div class="sk-box"></div>
+                          <div class="sk-box"></div>
+                        </div>
+                        <div class="sk-line wide"></div>
+                        <div class="sk-line mid"></div>
+                      </div>
+                    </div>
+                    <div class="mon-tag" data-i18n="demo.virtualTag">ScreenCaptureKit · Offscreen Display #4</div>
+                  </div>
+
+                  <div class="mon-preview-takeover" hidden>
+                    <div class="takeover-badge" data-i18n="demo.takeoverBadge">Browser Window on Main Screen</div>
+                    <p data-i18n="demo.takeoverNote">Automation paused for 2FA, login, or Touch ID Passkey.</p>
+                  </div>
+                </div>
+
+                <div class="mon-actionbar">
+                  <span class="mon-status-text" id="mon-status-text" data-i18n="demo.agentControl">Stealth Pilot has control</span>
+                  <button type="button" class="mon-action-btn" id="demo-toggle-btn" aria-pressed="false" data-i18n="demo.showBtn">Show on Desktop</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Frosted macOS Dock -->
+            <div class="desktop-dock" aria-hidden="true">
+              <span class="dock-slot dock-finder"></span>
+              <span class="dock-slot dock-term"></span>
+              <span class="dock-slot dock-pilot">
+                <img src="./assets/icon.png" alt="" width="34" height="34" />
+                <i class="dock-dot"></i>
+              </span>
+              <span class="dock-slot dock-chrome"></span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Card 2: Dark Editorial Intro Card -->
+    <section id="architecture" class="pane dark-pane intro-card">
+      <div class="noise-bg" aria-hidden="true"></div>
+      <div class="intro-content">
+        <div class="editorial-lead">
+          <h2 data-i18n="intro.leadTitle">Stealth Pilot wraps unmodified genuine Google Chrome in a native macOS menu bar shell.</h2>
+          <p data-i18n="intro.leadBody">It runs strictly headed on an offscreen Retina Display P3 virtual display — zero focus stealing, zero UA/JS spoofing, full Touch ID Passkeys, and 0 MB RAM when idle.</p>
+        </div>
+
+        <div class="dual-diagram" aria-label="Dual-display architecture diagram">
+          <div class="diag-node">
+            <div class="diag-eyebrow" data-i18n="intro.leftEyebrow">YOUR MAIN SCREEN</div>
+            <div class="diag-title" data-i18n="intro.leftTitle">Editor, terminal &amp; focus untouched</div>
+            <ul class="diag-list">
+              <li data-i18n="intro.leftItem1">SwiftUI menu bar + floating monitor</li>
+              <li data-i18n="intro.leftItem2">Live caller attribution (Claude Code, Codex, Cursor)</li>
+              <li data-i18n="intro.leftItem3">1-click Show on Desktop or Virtual Takeover</li>
+            </ul>
+          </div>
+
+          <div class="diag-bridge" aria-hidden="true">
+            <span class="bridge-line"></span>
+            <span class="bridge-pill">ScreenCaptureKit · 0 CDP</span>
+            <span class="bridge-line"></span>
+          </div>
+
+          <div class="diag-node is-accent">
+            <div class="diag-eyebrow" data-i18n="intro.rightEyebrow">OFFSCREEN CGVIRTUALDISPLAY · 1440×900@2X</div>
+            <div class="diag-title" data-i18n="intro.rightTitle">Unmodified Chrome (EQHXZ8M8AV)</div>
+            <ul class="diag-list">
+              <li data-i18n="intro.rightItem1">Metal WebGL, Display P3, Widevine CDM, natural chrome</li>
+              <li data-i18n="intro.rightItem2">Apple iCloud Keychain, Touch ID Passkeys, Mic &amp; Camera</li>
+              <li data-i18n="intro.rightItem3">patchright-core RPC (no Runtime.enable leak)</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Card 3: Split Local-First Card + Trio Feature Strip -->
+    <section class="pane local-card">
+      <div class="local-header">
+        <h2 data-i18n="local.title">Real Chrome, without the chaos.</h2>
+        <p class="local-sub" data-i18n="local.sub">No headless flags, no injected navigator shims, and no popups jumping over your active editor window.</p>
+      </div>
+
+      <div class="two-col-specs">
+        <article class="spec-block">
+          <h3 data-i18n="local.col1Title">Shared Offscreen Virtual Display</h3>
+          <p data-i18n="local.col1Body">A lightweight on-demand coordinator (src/coordinator.mjs) pools one 1440×900@2x Display P3 CGVirtualDisplay across active profiles using socket-bound refcounted leases, so 5–10+ concurrent profiles never hit Apple Silicon’s virtual display limit.</p>
+        </article>
+        <article class="spec-block">
+          <h3 data-i18n="local.col2Title">Unmodified Binary, Native Security</h3>
+          <p data-i18n="local.col2Body">Chrome’s genuine EQHXZ8M8AV bundle and embedded.provisionprofile stay completely untouched. Apple iCloud Keychain, Touch ID Passkeys, Microphone &amp; Camera TCC permissions work natively, while a transactional journal restores host com.google.Chrome defaults.</p>
+        </article>
+      </div>
+
+      <div class="trio-strip">
+        <div class="trio-card">
+          <span class="trio-kicker">01</span>
+          <h3 data-i18n="trio.t1Title">1-click desktop takeover</h3>
+          <p data-i18n="trio.t1Body">Bring any profile’s Chrome window to your main screen for 2FA, QR Passkeys, or manual verification, then release it back offscreen.</p>
+        </div>
+        <div class="trio-card">
+          <span class="trio-kicker">02</span>
+          <h3 data-i18n="trio.t2Title">Take over on virtual display</h3>
+          <p data-i18n="trio.t2Body">Right-click any profile to interact directly inside the enlarged preview window without moving Chrome windows onto your desktop.</p>
+        </div>
+        <div class="trio-card">
+          <span class="trio-kicker">03</span>
+          <h3 data-i18n="trio.t3Title">Live caller attribution</h3>
+          <p data-i18n="trio.t3Body">See in real time whether Claude Code, Codex, Antigravity, Cursor, OpenCode, or your shell is driving a browser profile.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Card 4: Interactive Agent Scripting Card -->
+    <section id="agents" class="pane dark-pane scripting-card">
+      <div class="noise-bg" aria-hidden="true"></div>
+      <div class="scripting-grid">
+        <div class="scripting-left">
+          <h2 data-i18n="script.title">A browser your agents and scripts can drive.</h2>
+          <p class="scripting-sub" data-i18n="script.sub">Every command talks over a per-profile Unix socket with serialized mutations, compact snapshots, and automatic idle teardown.</p>
+
+          <div class="script-tabs" role="tablist" aria-label="Agent workflow capabilities">
+            <button type="button" class="script-tab" role="tab" aria-selected="true" data-script="open" data-i18n="script.tab1">Navigate lazily on an offscreen display.</button>
+            <button type="button" class="script-tab" role="tab" aria-selected="false" data-script="snapshot" data-i18n="script.tab2">Read compact snapshots built for LLMs.</button>
+            <button type="button" class="script-tab" role="tab" aria-selected="false" data-script="interact" data-i18n="script.tab3">Click, fill forms, and evaluate JavaScript.</button>
+            <button type="button" class="script-tab" role="tab" aria-selected="false" data-script="parallel" data-i18n="script.tab4">Fan out across isolated profiles in parallel.</button>
+            <button type="button" class="script-tab" role="tab" aria-selected="false" data-script="takeover" data-i18n="script.tab5">Hand off to a human for 2FA or Passkeys.</button>
+            <button type="button" class="script-tab" role="tab" aria-selected="false" data-script="sleep" data-i18n="script.tab6">Checkpoint tabs and sleep back to 0 MB RAM.</button>
+          </div>
+        </div>
+
+        <div class="scripting-right">
+          <div class="code-panel">
+            <div class="code-panel-bar">
+              <span class="win-dots"><i></i><i></i><i></i></span>
+              <span class="code-panel-label" id="script-panel-label">sb — workflow</span>
+              <button type="button" class="copy-btn" id="copy-snippet-btn" data-i18n="script.copy">Copy CLAUDE.md snippet</button>
+            </div>
+            <pre class="code-block" id="script-code-view"><code><span class="tok-com"># First command lazily boots daemon + virtual display + Chrome</span>
+<span class="tok-op">$</span> <span class="tok-fn">sb</span> <span class="tok-kw">open</span> <span class="tok-str">https://example.com</span>
+<span class="tok-ok">{</span> <span class="tok-prop">"ok"</span><span class="tok-op">:</span> true, <span class="tok-prop">"mode"</span><span class="tok-op">:</span> <span class="tok-str">"virtual-display"</span>, <span class="tok-prop">"display"</span><span class="tok-op">:</span> <span class="tok-str">"1440x900@2x"</span> <span class="tok-ok">}</span></code></pre>
+            <div class="snippet-box">
+              <div class="snippet-header">
+                <span>CLAUDE.md / AGENTS.md</span>
+                <span class="copy-feedback" id="copy-feedback" aria-live="polite"></span>
+              </div>
+              <pre class="snippet-pre" id="agent-snippet-text">## Browser Automation (`sb`)
+- Use `sb open &lt;url&gt;` (lazily boots Chrome on an offscreen display).
+- Read pages with `sb snapshot --max-chars 1500` or `sb text &lt;sel&gt;`.
+- Interact via `sb click`, `sb fill`, `sb type`, `sb press`.
+- Run `sb show` / `sb hide` for manual 2FA or Passkey handoff.
+- Finish with `sb stop` (or `sb stop --all`) for 0 MB idle RAM.</pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Card 5: Two-Up Pair Row (Subgrid) -->
+    <section class="pair-row">
+      <article class="pane pair-card">
+        <div class="pair-copy">
+          <h2 data-i18n="pair1.title">Every running profile, one menu bar.</h2>
+          <p data-i18n="pair1.body">Inspect PIDs, memory footprints, active tabs, region/timezone badges, live caller, and URL across every running profile with <code>sb ps</code> or directly from the menu bar.</p>
+        </div>
+        <div class="pair-visual">
+          <div class="ps-card">
+            <div class="ps-row is-head">
+              <span>PROFILE</span><span>STATE</span><span>REGION</span><span>RAM</span>
+            </div>
+            <div class="ps-row">
+              <span><i class="dot-green"></i>default ★</span><span class="pill-mini">working</span><span>US · America/Los_Angeles</span><span>312 MB</span>
+            </div>
+            <div class="ps-row">
+              <span><i class="dot-amber"></i>work</span><span class="pill-mini">takeover</span><span>US · America/New_York</span><span>284 MB</span>
+            </div>
+            <div class="ps-row">
+              <span><i class="dot-gray"></i>jp-shop</span><span class="pill-mini">sleeping</span><span>JP · Asia/Tokyo</span><span>0 MB</span>
+            </div>
+          </div>
+        </div>
+      </article>
+
+      <article class="pane pair-card">
+        <div class="pair-copy">
+          <h2 data-i18n="pair2.title">0 MB idle. Hard memory ceiling.</h2>
+          <p data-i18n="pair2.body">Two-tier tab lifecycle keeps at most 2 active renderers live and suspends clean background tabs. Above 80% total RAM the governor trims; above 95% it checkpoints and hibernates; after 3 min idle, zero processes remain.</p>
+        </div>
+        <div class="pair-visual">
+          <div class="gov-card">
+            <div class="gov-row">
+              <span data-i18n="pair2.activeLabel">Active Renderers</span>
+              <strong>2 / 2 max</strong>
+            </div>
+            <div class="gov-bar"><span style="width: 34%"></span></div>
+            <div class="gov-row">
+              <span data-i18n="pair2.budgetLabel">Cross-Profile Budget (SB_MAX_TOTAL_RAM_MB)</span>
+              <strong>596 / 4096 MB</strong>
+            </div>
+            <div class="gov-bar"><span style="width: 15%"></span></div>
+            <div class="gov-footer" data-i18n="pair2.idleNote">Idle timeout (3 min) → saves 0600 session-tabs.json → 0 processes</div>
+          </div>
+        </div>
+      </article>
+    </section>
+
+    <!-- Card 6: Dark Isolation & Engine Guard Card -->
+    <section class="pane dark-pane capsules-card">
+      <div class="noise-bg" aria-hidden="true"></div>
+      <div class="capsules-inner">
+        <div class="editorial-lead">
+          <h2 data-i18n="caps.leadTitle">Built for hostile environments and real accounts.</h2>
+          <p data-i18n="caps.leadBody">No fragile init-scripts, no leaked shell secrets, and no orphaned Chromium processes left behind when a run exits early.</p>
+        </div>
+
+        <div class="two-col-specs dark-specs">
+          <article class="spec-block">
+            <h3 data-i18n="caps.c1Title">Native Engine Guard (kqueue + flock)</h3>
+            <p data-i18n="caps.c1Body">A detached kqueue() watchdog tears down a crashed daemon’s own Chrome tree without touching sibling profiles or the shared display, serializes profile mutations with POSIX flock, excludes Crashpad from Time Machine, and filters shell API keys from Chrome’s environment.</p>
+          </article>
+          <article class="spec-block">
+            <h3 data-i18n="caps.c2Title">Strict Per-Profile Vault &amp; Geo/WebRTC Sync</h3>
+            <p data-i18n="caps.c2Body">Every profile isolates its own user-data-chrome/, TOTP/password vault (Apple &amp; Chrome CSV import), software Passkeys, and geo-state.json (0700/0600). Egress IP geo syncs native timezone across frames and workers while locking WebRTC against non-proxied UDP leaks.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Card 7: Comparison Matrix & Animated Demo -->
+    <section id="compare" class="pane features-card">
+      <div class="compare-head">
+        <h2 data-i18n="cmp.title">How Stealth Pilot compares</h2>
+        <p data-i18n="cmp.sub">Local control and native macOS fidelity without cloud browser lock-in or headless compromises.</p>
+      </div>
+
+      <div class="table-wrap">
+        <table class="cmp-table">
+          <thead>
+            <tr>
+              <th scope="col" data-i18n="cmp.hCap">Capability</th>
+              <th scope="col">Stealth Pilot</th>
+              <th scope="col" data-i18n="cmp.hPw">Headless Playwright / Puppeteer</th>
+              <th scope="col" data-i18n="cmp.hCloud">Cloud Browser SaaS</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row" data-i18n="cmp.r1k">Browser Binary &amp; GPU</th>
+              <td data-i18n="cmp.r1a">Unmodified Google Chrome + Metal Display P3 (DPR=2)</td>
+              <td data-i18n="cmp.r1b">Headless shell / stripped flags / software WebGL</td>
+              <td data-i18n="cmp.r1c">Remote Linux container Chrome</td>
+            </tr>
+            <tr>
+              <th scope="row" data-i18n="cmp.r2k">Screen &amp; Focus Stealing</th>
+              <td data-i18n="cmp.r2a">Zero popups — parked on offscreen CGVirtualDisplay</td>
+              <td data-i18n="cmp.r2b">Blind headless, or pops windows over your workspace</td>
+              <td data-i18n="cmp.r2c">Remote only</td>
+            </tr>
+            <tr>
+              <th scope="row" data-i18n="cmp.r3k">Live Monitoring</th>
+              <td data-i18n="cmp.r3a">Passive ScreenCaptureKit window (0 CDP attach)</td>
+              <td data-i18n="cmp.r3b">Manual screenshots or DevTools attach</td>
+              <td data-i18n="cmp.r3c">WebRTC / VNC stream</td>
+            </tr>
+            <tr>
+              <th scope="row" data-i18n="cmp.r4k">Passkeys, Touch ID &amp; Mic</th>
+              <td data-i18n="cmp.r4a">Native iCloud Keychain, Touch ID, Mic &amp; Camera</td>
+              <td data-i18n="cmp.r4b">Mocked / unavailable</td>
+              <td data-i18n="cmp.r4c">No local Touch ID or iCloud</td>
+            </tr>
+            <tr>
+              <th scope="row" data-i18n="cmp.r5k">Human Takeover</th>
+              <td data-i18n="cmp.r5a">1-click Show on Desktop or Virtual Display takeover</td>
+              <td data-i18n="cmp.r5b">Restart browser or custom harness</td>
+              <td data-i18n="cmp.r5c">Hosted relay latency</td>
+            </tr>
+            <tr>
+              <th scope="row" data-i18n="cmp.r6k">Idle RAM &amp; Privacy</th>
+              <td data-i18n="cmp.r6a">0 MB auto-sleep · 100% local MIT</td>
+              <td data-i18n="cmp.r6b">Long-lived local Node &amp; Chromium processes</td>
+              <td data-i18n="cmp.r6c">Usage-billed · credentials leave device</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <figure class="demo-frame">
+        <img src="./assets/demo.gif" alt="Stealth Pilot CLI and menu bar monitor demo" width="960" height="540" loading="lazy" decoding="async" />
+        <figcaption data-i18n="cmp.demoCaption">CLI commands lazily boot Chrome on the offscreen virtual display while ScreenCaptureKit streams live into the menu bar monitor.</figcaption>
+      </figure>
+    </section>
+
+    <!-- Card 8: Rex-Style 3-Column Bottom Download Strip -->
+    <section class="pane signup">
+      <img class="signup-mark" src="./assets/icon.png" alt="Stealth Pilot" width="76" height="76" loading="lazy" decoding="async" />
+      <div class="signup-copy">
+        <h2 data-i18n="cta.title">Download your agent’s new browser.</h2>
+        <div class="quick-cmd-row">
+          <code>sb open https://example.com</code>
+          <span data-i18n="cta.note">macOS Apple Silicon · Developer ID Signed · MIT</span>
+        </div>
+      </div>
+      <div class="cta-row">
+        <a class="button button-primary button-download button-lg" href="https://github.com/nyaaorick/stealth-browser/releases/latest" target="_blank" rel="noopener noreferrer">
+          <span class="btn-label" data-i18n="cta.download">Download DMG</span>
+          <span class="btn-glyph" aria-hidden="true">↓</span>
+        </a>
+        <a class="button button-secondary button-lg" href="https://github.com/nyaaorick/stealth-browser" target="_blank" rel="noopener noreferrer" data-i18n="cta.github">View on GitHub</a>
+      </div>
+    </section>
+  </main>
+
+  <footer class="sp-footer">
+    <div class="footer-inner">
+      <p class="footer-brand">Stealth Pilot · MIT License · macOS Apple Silicon</p>
+      <nav class="footer-nav" aria-label="Footer links">
+        <a href="https://github.com/nyaaorick/stealth-browser/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="foot.releases">Releases</a>
+        <a href="https://github.com/nyaaorick/stealth-browser#readme" target="_blank" rel="noopener noreferrer" data-i18n="foot.docs">Documentation</a>
+        <button type="button" class="footer-lang" data-lang-toggle>简体中文</button>
+        <a href="https://github.com/nyaaorick/stealth-browser/issues" target="_blank" rel="noopener noreferrer" data-i18n="foot.issues">Issues</a>
+        <a href="https://github.com/nyaaorick/stealth-browser" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+    </div>
+  </footer>
+
+  <script src="./app.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,40 @@
+name: Bug Report
+description: Report a bug in Stealth Pilot (app, CLI, virtual display, or Chrome kernel)
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please fill in the details below so we can reproduce it quickly.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Exact `sb` commands or app actions that trigger the issue.
+      placeholder: |
+        1. Launch Stealth Pilot.app
+        2. Run `sb open ...`
+        3. Observe error...
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: "`sb doctor` output"
+      description: Run `sb doctor` (redact any personal paths or proxy credentials if needed).
+      render: shell
+  - type: input
+    id: environment
+    attributes:
+      label: macOS version & hardware
+      placeholder: "e.g. macOS 15.x on M3 Pro, Stealth Pilot v2.1.0"
+    validations:
+      required: true

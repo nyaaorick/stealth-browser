@@ -1,50 +1,65 @@
-# stealth-browser
+<div align="center">
 
-**An agent-first macOS browser engine & menu bar shell — unmodified genuine Google Chrome running strictly headed in two modes: default offscreen virtual-display background mode, or foreground `--visible` mode.**
+<img src="./assets/icon.png" width="92" alt="Stealth Pilot" />
 
-![stealth-browser demo](./assets/demo.gif)
+# Stealth Pilot
 
-> **Disclaimer**
->
-> This project is provided **strictly for personal research, browser automation, and authorized testing**. Do not use it to violate any website's Terms of Service, bypass security controls, or perform unauthorized automation. You are solely responsible for how you use this tool.
+**An agent-first macOS browser engine & menu bar shell — unmodified genuine Google Chrome running on an offscreen virtual display, with ScreenCaptureKit live preview, instant human takeover, and 0 MB idle sleep.**
 
----
+[![Release](https://img.shields.io/github/v/release/nyaaorick/stealth-browser?style=flat-square&color=FF703D&labelColor=1B2029)](https://github.com/nyaaorick/stealth-browser/releases/latest)
+[![Platform](https://img.shields.io/badge/macOS-Apple%20Silicon-1B2029?style=flat-square&labelColor=1B2029)](https://github.com/nyaaorick/stealth-browser/releases/latest)
+[![Engine](https://img.shields.io/badge/Engine-Genuine%20Chrome-1B2029?style=flat-square&labelColor=1B2029)](#architecture)
+[![License](https://img.shields.io/badge/License-MIT-1B2029?style=flat-square&labelColor=1B2029)](./LICENSE)
+[![Stars](https://img.shields.io/github/stars/nyaaorick/stealth-browser?style=flat-square&color=1B2029&labelColor=1B2029)](https://github.com/nyaaorick/stealth-browser/stargazers)
 
-## Architecture
+[Download macOS DMG](https://github.com/nyaaorick/stealth-browser/releases/latest) · [Website](https://nyaaorick.github.io/stealth-browser/) · [Quick Start](#quick-start) · [Use with AI Agents](#use-with-ai-agents) · [Architecture](#architecture) · [简体中文](./README.zh-CN.md)
 
-`stealth-browser` (`sb`) wraps an **unmodified genuine Google Chrome** bundle (`EQHXZ8M8AV`, with `Contents/embedded.provisionprofile` and Widevine CDM intact) inside a lightweight Swift/AppKit menu bar shell and per-profile Unix-socket daemons:
+<br />
 
-- **Pure Two Headed Modes (No Headless Mode, Zero UA/JS Spoofing)**
-  - **Virtual-Display Background Mode (default)**: leases an offscreen macOS `CGVirtualDisplay` (`runtime/bin/vdisplay`, `1440x900@2x`, Display P3, 60 Hz) from the shared display pool so genuine Google Chrome runs headed in the background with hardware Metal WebGL, Retina DPR=2, genuine window chrome (`inner < outer`), zero main-screen popups, and zero focus stealing.
-  - **Foreground Mode (`--visible` / `visible: true`)**: launches directly onto your main desktop without a virtual display.
-  - Headless mode and legacy CfT/UA-CH/init-script spoofing layers have been removed; websites see unmodified native Chrome.
-- **Unmodified Chrome Passkeys & Security**
-  - Preserves Apple iCloud Keychain / Passwords, local Touch ID (`uvpaa` + conditional mediation), Google Cloud Passkeys / Chrome Sync, and iPhone QR / hardware security keys, while keeping host `com.google.Chrome` plist isolation via a transactional host-plist journal (`LastRunAppBundlePath` restoration), Crashpad isolation (`BREAKPAD_DUMP_LOCATION`), scoped process env (no leaked shell secrets), and a `.noindex` dev kernel path + `lsregister -u` deduplication.
-- **Swift Menu Bar + Floating ScreenCaptureKit Monitor (`StealthBrowser.app`)**
-  - Passive virtual-display monitoring via `ScreenCaptureKit` (`SCContentFilter` scoped strictly to the selected profile's exact Chrome PID + verified managed kernel executable — zero CDP attachment, empty preview when identity cannot be verified), real-time caller attribution (`Claude Code`, `Codex`, `Antigravity`, `Cursor`, `OpenCode`, shells), one-click **Show / Hide** takeover, **Stop All**, **Install sb CLI**, Dock activation surfacing, and macOS default-browser link routing (`sb open-external`).
-  - Profile pills show a live status dot (sleeping / running / working / takeover), the active default `★`, and a read-only region / timezone badge. `+` creates a profile; the actions menu offers **Edit**, **Clone** (configuration-only by default), **Delete**, **Wake / Start**, **Stop**, and **Set Active Default**. The app never triggers geo lookups.
-- **Native Engine Guard & Lifecycle Resilience (`runtime/bin/engine-guard`)**
-  - Detached `kqueue()` watchdog cleans up a crashed daemon's own Chrome process tree and reconciles the host plist (under the same journal lock as the JS side) even after daemon `SIGKILL` — it never touches the shared virtual display; POSIX `flock` leases serialize profile mutations; `URL` / `NSURLIsExcludedFromBackupKey` marks Crashpad and caches excluded from Time Machine; `--check-policy` surfaces forced Chrome enterprise policies; `--tree-mem` measures process-tree memory.
-- **On-Demand Resource Coordinator (`src/coordinator.mjs`)**
-  - **Shared virtual display pool**: one `1440x900@2x` Display P3 HiDPI display hosts every profile window (smaller windows sit inside it; `SB_VDISPLAY_SIZE=WxH` enlarges it), handed out as socket-bound refcounted leases, so 5–10+ concurrent profiles never hit Apple Silicon's display limit. Only the coordinator owns the display helper: killing one daemon cannot blank the others.
-  - **Cross-profile memory governor** (`SB_MAX_TOTAL_RAM_MB`, default `4096`): sums each profile's Chrome process-tree memory (physical footprint, as in Activity Monitor; raw RSS is reported too). Above 80% it trims the oldest inactive profile's clean background tabs; above 95% it checkpoints `session-tabs.json` and hibernates the least-recently-used inactive profile. Profiles with active requests, human takeover, watchers, or uncheckpointable state (unsaved input, media, sign-in flows) are never touched, and a failed checkpoint cancels hibernation.
-  - Spawned lazily by the first browser launch and exits with the last lease: after `sb stop --all` (or once every profile sleeps) **0 Chrome, 0 daemon, 0 coordinator, 0 vdisplay, 0 engine-guard** processes remain. No LaunchAgent.
-- **Two-Tier Low-RAM Tab Lifecycle + Auto-Sleep (`0 RAM` Idle)**
-  - Only the active tab + recent active budget (default `<= 2` active renderers) stay live inside Chrome; excess clean background tabs are automatically **suspended** (`url`, `title`, scroll position, same-origin `sessionStorage`, and non-password form drafts captured cleanly while protecting active logins, `onbeforeunload`, playing media, and pinned tabs).
-  - Chrome native Memory Saver (`high_efficiency_mode`) and disabled background preloading (`net.network_prediction_options = 2`) curb background renderer bloat; `daemon.mjs` lazy-loads `patchright-core` with `--max-old-space-size=96` and auto-saves tabs to `0600` `session-tabs.json` on 3-minute idle sleep (0 RAM idle). Use `sb trim` / `sb pin` / `sb unpin` for manual control.
-- **Strict Per-Profile Account Isolation**
-  - Everything StealthBrowser manages lives under `profiles/<name>/` and is 100% isolated per profile: `user-data-chrome/` (cookies, storage, Chrome-saved logins), `vault.json` (passwords + TOTP), software `passkeys.json`, `geo-state.json`, `session-tabs.json`, `crashpad/`, `downloads/`, and `profile.json` (`0700` dirs, `0600` files, atomic temp+rename writes). There is no global credential store: `sb [-p <name>] vault ...` / `passkey ...` / `login` always use the target profile, and a legacy global `vault.json` / `passkeys.json` is moved once into `profiles/default/` (never overwriting an existing file).
-  - **Boundary**: macOS Touch ID and Apple iCloud Keychain / Passwords are scoped to your macOS user and Apple Account, not to a StealthBrowser profile — the same is true for any Google account you sign into Chrome Sync with.
-  - `sb profile clone <src> <dst>` copies configuration only; cookies, vault, passkeys and proxy credentials are copied only with `--include-secrets` and/or `--include-browser-state`.
-  - Profile sockets are namespaced by the canonical state root, so separate `SB_HOME` roots never collide.
-- **Network Location, Timezone & WebRTC Sync (`src/geo.mjs`)**
-  - `profile.json` schema v2 adds `geoMode`: `auto` (default for new profiles) follows the network egress, `manual` uses `--tz` / `--geolocation`, `off` stays host-native. Existing v1 profiles migrate to `manual` (explicit timezone) or `off`.
-  - Resolution happens **only at browser launch and on explicit `sb geo sync`** — no polling, no network-change watcher, no GUI trigger. One network plan (profile `--proxy` → `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` + `NO_PROXY` → macOS system proxy → direct/VPN) feeds both Chrome and the lookup; the egress IP is probed through that route and located via keyless HTTPS providers (`ipwho.is` → `ipapi.co` → `reallyfreegeoip.org`) with a 5-minute cache keyed by (egress IP, route). Authenticated SOCKS is rejected explicitly because Chrome cannot use it.
-  - Applied natively (launch `timezoneId` + `geolocation`, CDP `Emulation.*` on sync) with zero JavaScript patching, identical in the main frame, iframes, DedicatedWorker, SharedWorker and ServiceWorker. `locale` is never changed automatically. Geolocation permission stays `prompt` unless you run `sb geo grant <origin>`. `webrtc.ip_handling_policy = disable_non_proxied_udp` is enforced after user preference merging.
+<img src="./assets/demo.gif" width="820" alt="Stealth Pilot CLI and menu bar demo" />
+
+</div>
 
 ---
 
-## Requirements & Setup (Development)
+## Why Stealth Pilot?
+
+Most browser automation setups force an ugly trade-off: **headless browsers** leak automation signals, break WebGL/Passkeys, and run blind; **headed automation** steals your keyboard focus and covers your screen; **cloud browser SaaS** adds latency, remote billing, and credential exposure.
+
+**Stealth Pilot (`sb`)** runs an **unmodified genuine Google Chrome** binary (`EQHXZ8M8AV`, with `embedded.provisionprofile` and Widevine CDM intact) on a shared offscreen macOS `CGVirtualDisplay` (`1440×900@2x`, Display P3) — strictly local, zero UA/JS spoofing, and zero MB when idle.
+
+| Capability | Stealth Pilot | Headless Playwright / Puppeteer | Cloud Browser SaaS |
+| --- | --- | --- | --- |
+| **Browser Binary & GPU** | Unmodified Google Chrome + Metal Display P3 (`DPR=2`) | Headless shell / stripped flags / software WebGL | Remote container Chrome |
+| **Screen & Focus Stealing** | Zero popups — parked on offscreen `CGVirtualDisplay` | None, or pops windows over your desktop | Remote only |
+| **Live Preview** | Passive `ScreenCaptureKit` menu bar / floating window (0 CDP attach) | Manual screenshots or DevTools | WebRTC / VNC stream |
+| **Passkeys, Touch ID & Media** | Apple iCloud Keychain, Touch ID (`uvpaa`), Mic & Camera | Broken / mocked keychain | No local Touch ID / iCloud |
+| **Human Takeover (2FA / Captcha)** | 1-click **Show on Desktop** or **Take Over on Virtual Display** | Restart headed or complex workarounds | Slow browser relay |
+| **Profile & Geo Isolation** | Strictly scoped `profiles/<name>/` + egress Geo/Timezone/WebRTC sync | Manual `userDataDir` plumbing | Per-session billing |
+| **Idle Memory & Privacy** | Auto-checkpoints tabs and exits to **0 MB RAM** · 100% local MIT | Long-lived Node / Chromium processes | Hosted / usage-based |
+
+---
+
+## Quick Start
+
+### Option 1: macOS App (Recommended)
+
+1. Download **`Stealth Pilot.dmg`** from [**GitHub Releases**](https://github.com/nyaaorick/stealth-browser/releases/latest).
+2. Drag **`Stealth Pilot.app`** into `/Applications` and launch it from the menu bar.
+3. Click the **Gear** menu → **Install sb CLI** to link `/usr/local/bin/sb`.
+4. Run your first command — the first launch fetches and SHA-256 verifies genuine Google Chrome (`EQHXZ8M8AV`) directly from Google Omaha / release mirror outside the app bundle:
+
+```sh
+sb open https://example.com
+sb snapshot --max-chars 1500
+sb show          # bring Chrome onto your desktop for 2FA / Passkeys
+sb hide          # return Chrome to the offscreen virtual display
+sb stop          # checkpoint tabs and exit to 0 MB RAM
+```
+
+> **Note:** `Stealth Pilot.app` is Developer ID signed (`3K364SBQT3`) with Hardened Runtime. If macOS Gatekeeper warns on first launch of an unnotarized DMG, run `xattr -dr com.apple.quarantine "/Applications/Stealth Pilot.app"` once.
+
+### Option 2: From Source
 
 Requires **Node.js >= 20**, **Xcode Command Line Tools** (`clang`, `swiftc`), and `/Applications/Google Chrome.app` on macOS Apple Silicon (`darwin/arm64`).
 
@@ -58,7 +73,47 @@ npm run doctor
 
 ---
 
-## CLI Usage (`sb`)
+## Use with AI Agents
+
+`sb` is built for coding and computer-use agents (**Claude Code**, **Codex**, **Cursor**, **OpenCode**, **Antigravity**). Drop this snippet into your `CLAUDE.md` or `AGENTS.md`:
+
+```markdown
+## Browser Automation (`sb`)
+- Use `sb open <url>` to navigate (lazily starts Chrome on an offscreen virtual display).
+- Inspect pages with `sb snapshot --max-chars 1500`, `sb text <selector>`, or `sb screenshot ./shot.png`.
+- Interact via `sb click <selector>`, `sb fill <selector> <value>`, `sb type`, `sb press <key>`.
+- For manual 2FA, login, or Passkey prompts, run `sb show` (and `sb hide` when done).
+- Run `sb stop` (or `sb stop --all`) after finishing to save session tabs and return to 0 MB RAM.
+```
+
+The menu bar monitor automatically attributes live commands back to their caller (`Claude Code`, `Codex`, `Antigravity`, `Cursor`, `OpenCode`, or shell), lets you pause automation for **Show on Desktop** or **Take Over on Virtual Display**, and protects active human input from accidental agent mutations.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+  Agents["AI Agents & CLI<br/>Claude Code · Codex · Cursor · sb"] -->|"Unix Socket NDJSON RPC"| Daemon["Per-Profile Daemon<br/>src/daemon.mjs (Lazy Auto-Sleep)"]
+  Daemon -->|"Lease Virtual Display + RAM Budget"| Coord["Resource Coordinator<br/>src/coordinator.mjs + vdisplay"]
+  Daemon -->|"patchright-core (No Runtime.enable Leak)"| Chrome["Unmodified Google Chrome<br/>EQHXZ8M8AV · Metal Display P3"]
+  Guard["Native Engine Guard<br/>kqueue Watchdog + flock"] -.->|"Reaps Orphans & Restores Host Plist"| Chrome
+  App["Stealth Pilot.app<br/>SwiftUI Menu Bar + Floating Panel"] -->|"ScreenCaptureKit (0 CDP Attach)"| Chrome
+```
+
+- **Two Pure Headed Modes (Zero UA/JS Spoofing)**: Defaults to an offscreen `CGVirtualDisplay` (`1440×900@2x`, Display P3, 60 Hz) for real Metal WebGL, Retina `DPR=2`, and natural window chrome (`inner < outer`) without stealing focus; pass `--visible` / `visible: true` to launch directly on your desktop. Headless mode and legacy JS spoofing layers are completely removed.
+- **Unmodified Chrome Passkeys, Media & Host Isolation**: Preserves Apple iCloud Keychain / Passwords, local Touch ID (`uvpaa`), Google Cloud Passkeys / Chrome Sync, and macOS TCC Microphone & Camera access (`audio-input` / `camera` entitlements), while isolating `com.google.Chrome` (`LastRunAppBundlePath` transactional journal), Crashpad (`BREAKPAD_DUMP_LOCATION`), and scoped env vars (never leaking shell API keys).
+- **Floating ScreenCaptureKit Monitor & Virtual Takeover**: Passive `SCContentFilter` preview verified against the profile's exact Chrome PID and kernel executable (zero CDP attachment). Supports **Show on Desktop**, **Take Over on Virtual Display** (seamless mouse warping and Cadence/ABC input-source switching inside the preview), profile switching, and default-browser link routing (`sb open-external`).
+- **Shared Virtual Display Pool & Memory Governor**: `src/coordinator.mjs` shares one HiDPI Display P3 virtual display across concurrent profiles (avoiding Apple Silicon display limits) and tracks Chrome process-tree footprint (`SB_MAX_TOTAL_RAM_MB`, default `4096`): trims clean background tabs above 80% and checkpoints + hibernates idle profiles above 95%. Exits to **0 processes** when all profiles sleep.
+- **Two-Tier Low-RAM Tabs & 0 MB Idle Sleep**: Keeps at most 2 active renderers live by default (`SB_MAX_ACTIVE_TABS`); suspends excess clean tabs with state capture (protecting logins, forms, `onbeforeunload`, playing media, and pinned tabs), and auto-checkpoints to `0600` `session-tabs.json` on 3-minute idle sleep.
+- **Strict Per-Profile Isolation & Native Geo/WebRTC Sync**: Each profile stores its own `user-data-chrome/`, `vault.json` (passwords + TOTP), software `passkeys.json`, `geo-state.json`, `session-tabs.json`, `crashpad/`, and `downloads/` under `0700`/`0600` permissions. `geoMode: auto` probes egress IP through the profile's proxy/VPN route at launch (or `sb geo sync`) and applies native timezone + geolocation across frames and workers while enforcing `webrtc.ip_handling_policy = disable_non_proxied_udp`.
+
+---
+
+## Reference & Guides
+
+<details>
+<summary><strong>Full CLI Command Reference (<code>sb</code>)</strong></summary>
 
 ```sh
 # Diagnose Chrome kernel integrity hashes, codesign, provisioning profile, engine-guard, policies, host plist, and vdisplay
@@ -122,7 +177,10 @@ sb stop
 sb stop --all
 ```
 
-### Controlling One or Many Profiles
+</details>
+
+<details>
+<summary><strong>Multi-Profile Concurrency, Batch RPC & Geo Management</strong></summary>
 
 ```sh
 sb -p work open https://example.com          # one profile; never changes the active default
@@ -137,9 +195,7 @@ sb ps                                        # running profiles: PIDs, Chrome me
 sb ps --json                                 # plus shared coordinator / virtual display overhead
 ```
 
-Batch commands print input-ordered JSON `{ version: 1, command, ok, summary: { total, succeeded, failed }, results: [{ profile, ok, durationMs, data | error }] }` and exit `0` (all ok), `1` (a target failed) or `2` (invalid usage). Streaming, interactive and credential commands (`watch`, `login`, `vault`, `passkey`, `open-external`) are single-profile only. Mutating commands are serialized per profile, and blocked during human takeover unless `--force` is passed.
-
-### Multi-Profile Management (`sb profile`)
+Batch commands print input-ordered JSON `{ version: 1, command, ok, summary: { total, succeeded, failed }, results: [{ profile, ok, durationMs, data | error }] }` and exit `0` (all ok), `1` (a target failed) or `2` (invalid usage). Streaming, interactive and credential commands (`watch`, `login`, `vault`, `passkey`, `open-external`) are single-profile only. Mutating commands are serialized per profile. Desktop takeover accepts `--force`; in-preview virtual takeover blocks agent mutations even with `--force` (except an explicit forced stop).
 
 ```sh
 sb profile list
@@ -159,7 +215,10 @@ sb -p jp-shop geo grant https://maps.example.com
 sb -p jp-shop geo revoke https://maps.example.com
 ```
 
-### Environment Variables
+</details>
+
+<details>
+<summary><strong>Environment Variables</strong></summary>
 
 | Variable | Default | Description |
 | --- | --- | --- |
@@ -173,9 +232,10 @@ sb -p jp-shop geo revoke https://maps.example.com
 | `SB_MAX_VDISPLAYS` | `2` | Maximum virtual displays in the pool (a second one may lose Display P3) |
 | `SB_WATCH_PROTO` | `ansi` | Default terminal protocol for `sb watch` (`ansi` or `kitty`) |
 
----
+</details>
 
-## Node.js API
+<details>
+<summary><strong>Node.js API</strong></summary>
 
 ```js
 import {
@@ -199,9 +259,10 @@ await hideBrowserWindow(ctx);
 await closeBrowserGracefully(ctx);
 ```
 
----
+</details>
 
-## Build, Test & DMG Packaging
+<details>
+<summary><strong>Build, Test & DMG Packaging</strong></summary>
 
 ```sh
 # Sync & cryptographically verify unmodified Chrome kernel
@@ -212,15 +273,21 @@ npm run sync-chrome:check
 # geo route / cache / native worker consistency, WebRTC prefs, memory governor and 0-RAM sleep tests
 npm test
 
-# Build StealthBrowser.app, sign outer binaries (3K364SBQT3 + Hardened Runtime) while preserving Chrome (EQHXZ8M8AV),
-# run the full strict fingerprint release gate, and output signed dist/StealthBrowser.dmg.
+# Build Stealth Pilot.app, sign outer binaries (3K364SBQT3 + Hardened Runtime) while preserving Chrome (EQHXZ8M8AV),
+# run the full strict fingerprint release gate, and output signed dist/Stealth Pilot.dmg.
 # Stop running profiles and the menu bar app first so extra virtual displays cannot cost Display P3:
-~/.local/bin/sb stop --all || true; pkill -x StealthBrowser || true
+/usr/local/bin/sb stop --all || true; pkill -x StealthBrowser || true
 npm run build:dmg
 ```
 
+</details>
+
 ---
 
-## License
+## Contributing & Security
 
-[MIT](./LICENSE)
+Contributions, bug reports, and ideas are welcome — see [CONTRIBUTING.md](./CONTRIBUTING.md) and [SECURITY.md](./SECURITY.md).
+
+> **Disclaimer:** This project is provided **strictly for personal research, browser automation, and authorized testing**. Do not use it to violate any website's Terms of Service, bypass security controls, or perform unauthorized automation. You are solely responsible for how you use this tool.
+
+Licensed under the [MIT License](./LICENSE).
