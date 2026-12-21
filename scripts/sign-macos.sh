@@ -22,9 +22,15 @@ KERNEL_LOCK="$APP/Contents/Resources/kernel-lock.json"
 LEGACY_EMBEDDED_CHROME="$APP/Contents/Helpers/browser/kernel/Google Chrome.app"
 ENGINE_GUARD_BIN="$APP/Contents/Helpers/engine-guard"
 APP_ENTITLEMENTS="$ENT_DIR/app.plist"
+SPARKLE_FW="$APP/Contents/Frameworks/Sparkle.framework"
+SPARKLE_VER="$SPARKLE_FW/Versions/B"
 
 if [[ ! -f "$KERNEL_LOCK" || -L "$KERNEL_LOCK" ]]; then
   echo "error: Resources/kernel-lock.json missing at $KERNEL_LOCK" >&2
+  exit 1
+fi
+if [[ ! -d "$SPARKLE_FW" || ! -f "$SPARKLE_VER/Sparkle" ]]; then
+  echo "error: Sparkle.framework missing or incomplete at $SPARKLE_FW" >&2
   exit 1
 fi
 if [[ -e "$LEGACY_EMBEDDED_CHROME" ]]; then
@@ -60,13 +66,20 @@ sign_bin() {
   fi
 }
 
-echo "[sign] 1/2 signing embedded Node, vdisplay, engine-guard, and sb CLI..."
+echo "[sign] 1/3 signing Sparkle.framework strictly inside-out..."
+sign_bin "$SPARKLE_VER/XPCServices/Installer.xpc"
+codesign --force --sign "$SIGN_IDENTITY" --options runtime --timestamp --preserve-metadata=entitlements "$SPARKLE_VER/XPCServices/Downloader.xpc"
+sign_bin "$SPARKLE_VER/Autoupdate"
+sign_bin "$SPARKLE_VER/Updater.app"
+sign_bin "$SPARKLE_FW"
+
+echo "[sign] 2/3 signing embedded Node, vdisplay, engine-guard, and sb CLI..."
 sign_bin "$APP/Contents/Helpers/node" "$ENT_DIR/node.plist"
 sign_bin "$APP/Contents/Helpers/vdisplay"
 sign_bin "$ENGINE_GUARD_BIN"
 sign_bin "$APP/Contents/MacOS/sb"
 
-echo "[sign] 2/2 signing StealthBrowser binary & outer bundle..."
+echo "[sign] 3/3 signing StealthBrowser binary & outer bundle..."
 sign_bin "$APP/Contents/MacOS/StealthBrowser" "$APP_ENTITLEMENTS"
 sign_bin "$APP" "$APP_ENTITLEMENTS"
 
@@ -75,15 +88,21 @@ codesign --verify --deep --strict --verbose=4 "$APP"
 
 echo "[verify] auditing all Mach-O signatures and entitlements inside slim bundle..."
 python3 - "$APP" <<'PY'
-import os, plistlib, re, subprocess, sys
+import base64, os, plistlib, re, subprocess, sys
 
 app = os.path.abspath(sys.argv[1])
+sparkle_ver = os.path.join(app, "Contents", "Frameworks", "Sparkle.framework", "Versions", "B")
 expected_outer = {
     os.path.abspath(os.path.join(app, "Contents", "Helpers", "node")),
     os.path.abspath(os.path.join(app, "Contents", "Helpers", "vdisplay")),
     os.path.abspath(os.path.join(app, "Contents", "Helpers", "engine-guard")),
     os.path.abspath(os.path.join(app, "Contents", "MacOS", "sb")),
     os.path.abspath(os.path.join(app, "Contents", "MacOS", "StealthBrowser")),
+    os.path.abspath(os.path.join(sparkle_ver, "Sparkle")),
+    os.path.abspath(os.path.join(sparkle_ver, "Autoupdate")),
+    os.path.abspath(os.path.join(sparkle_ver, "Updater.app", "Contents", "MacOS", "Updater")),
+    os.path.abspath(os.path.join(sparkle_ver, "XPCServices", "Installer.xpc", "Contents", "MacOS", "Installer")),
+    os.path.abspath(os.path.join(sparkle_ver, "XPCServices", "Downloader.xpc", "Contents", "MacOS", "Downloader")),
 }
 seen_outer = set()
 bad = []
@@ -143,6 +162,21 @@ try:
         val = info_plist.get(key)
         if not isinstance(val, str) or not val.strip():
             bad.append(f"Missing or empty Info.plist usage description {key} in {info_plist_path}")
+    feed_url = info_plist.get("SUFeedURL")
+    if not isinstance(feed_url, str) or not feed_url.startswith("https://"):
+        bad.append(f"Missing or non-HTTPS SUFeedURL in {info_plist_path}: {feed_url!r}")
+    pub_key = info_plist.get("SUPublicEDKey")
+    if not isinstance(pub_key, str) or not pub_key.strip():
+        bad.append(f"Missing SUPublicEDKey in {info_plist_path}")
+    else:
+        try:
+            raw_key = base64.b64decode(pub_key.strip(), validate=True)
+            if len(raw_key) != 32:
+                bad.append(f"SUPublicEDKey must decode to 32 bytes (got {len(raw_key)}) in {info_plist_path}")
+        except Exception as exc:
+            bad.append(f"Invalid base64 SUPublicEDKey in {info_plist_path}: {exc}")
+    if info_plist.get("SUEnableAutomaticChecks") is not True:
+        bad.append(f"Missing or false SUEnableAutomaticChecks in {info_plist_path}")
 except Exception as exc:
     bad.append(f"Failed reading Info.plist at {info_plist_path}: {exc}")
 
@@ -151,9 +185,19 @@ if bad:
     sys.exit(1)
 
 print(
-    f"✅ Audited {checked} outer Mach-O binaries (all 3K364SBQT3+Hardened Runtime, audio-input/camera entitlements & Info.plist usage descriptions verified), zero adhoc/get-task-allow, zero embedded Chrome binaries."
+    f"✅ Audited {checked} outer Mach-O binaries (all 3K364SBQT3+Hardened Runtime, Sparkle framework, audio-input/camera entitlements & Info.plist usage/appcast keys verified), zero adhoc/get-task-allow, zero embedded Chrome binaries."
 )
 PY
+
+echo "[verify] checking Sparkle framework rpath & linkage on StealthBrowser..."
+otool -L "$APP/Contents/MacOS/StealthBrowser" | grep -Fq "@rpath/Sparkle.framework/" || {
+  echo "error: StealthBrowser is not linked against @rpath/Sparkle.framework/" >&2
+  exit 1
+}
+otool -l "$APP/Contents/MacOS/StealthBrowser" | grep -Fq "@loader_path/../Frameworks" || {
+  echo "error: StealthBrowser is missing LC_RPATH @loader_path/../Frameworks" >&2
+  exit 1
+}
 
 echo "[verify] smoke-testing embedded Hardened Runtime node..."
 "$APP/Contents/Helpers/node" -e "console.log('✅ embedded node ok:', process.version, process.arch)"

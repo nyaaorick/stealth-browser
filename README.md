@@ -42,12 +42,15 @@ Most browser automation setups force an ugly trade-off: **headless browsers** le
 
 ## Quick Start
 
-### Option 1: macOS App (Recommended)
+### Option 1: Homebrew Cask (Recommended)
 
-1. Download **`Stealth Pilot.dmg`** from [**GitHub Releases**](https://github.com/nyaaorick/stealth-browser/releases/latest).
-2. Drag **`Stealth Pilot.app`** into `/Applications` and launch it from the menu bar.
-3. Click the **Gear** menu → **Install sb CLI** to link `/usr/local/bin/sb`.
-4. Run your first command — the first launch fetches and SHA-256 verifies genuine Google Chrome (`EQHXZ8M8AV`) directly from Google Omaha / release mirror outside the app bundle:
+Install **`Stealth Pilot.app`** and link the **`sb`** CLI automatically in one command:
+
+```sh
+brew install --cask nyaaorick/tap/stealth-pilot
+```
+
+Launch **Stealth Pilot** from `/Applications`, open the **Gear** menu → **Install Chrome Kernel** (or run any `sb` command) to fetch and SHA-256 verify genuine Google Chrome (`EQHXZ8M8AV`), and use **Gear menu → Check for Updates…** for built-in **Sparkle 2** automatic updates.
 
 ```sh
 sb open https://example.com
@@ -57,9 +60,15 @@ sb hide          # return Chrome to the offscreen virtual display
 sb stop          # checkpoint tabs and exit to 0 MB RAM
 ```
 
-> **Note:** `Stealth Pilot.app` is Developer ID signed (`3K364SBQT3`) with Hardened Runtime. If macOS Gatekeeper warns on first launch of an unnotarized DMG, run `xattr -dr com.apple.quarantine "/Applications/Stealth Pilot.app"` once.
+### Option 2: Direct macOS DMG
 
-### Option 2: From Source
+1. Download the latest DMG (`Stealth-Pilot-*-arm64.dmg` / `Stealth Pilot.dmg`) from [**GitHub Releases**](https://github.com/nyaaorick/stealth-browser/releases/latest).
+2. Drag **`Stealth Pilot.app`** into `/Applications` and launch it from the menu bar.
+3. Click the **Gear** menu → **Install sb CLI** to link `/usr/local/bin/sb`.
+
+> **Note:** `Stealth Pilot.app` is Developer ID signed (`3K364SBQT3`) with Hardened Runtime, Sparkle Ed25519 appcast verification, and notarization support (`scripts/build-dmg.sh --notarize`). If macOS Gatekeeper warns on an earlier unnotarized DMG (such as `v2.1.0`), run `xattr -dr com.apple.quarantine "/Applications/Stealth Pilot.app"` once.
+
+### Option 3: From Source
 
 Requires **Node.js >= 20**, **Xcode Command Line Tools** (`clang`, `swiftc`), and `/Applications/Google Chrome.app` on macOS Apple Silicon (`darwin/arm64`).
 
@@ -265,6 +274,9 @@ await closeBrowserGracefully(ctx);
 <summary><strong>Build, Test & DMG Packaging</strong></summary>
 
 ```sh
+# Fetch pinned Sparkle 2 framework & signing tools
+npm run sparkle:fetch
+
 # Sync & cryptographically verify unmodified Chrome kernel
 npm run sync-chrome
 npm run sync-chrome:check
@@ -273,11 +285,15 @@ npm run sync-chrome:check
 # geo route / cache / native worker consistency, WebRTC prefs, memory governor and 0-RAM sleep tests
 npm test
 
-# Build Stealth Pilot.app, sign outer binaries (3K364SBQT3 + Hardened Runtime) while preserving Chrome (EQHXZ8M8AV),
-# run the full strict fingerprint release gate, and output signed dist/Stealth Pilot.dmg.
+# Build Stealth Pilot.app (with Sparkle.framework), sign outer binaries (3K364SBQT3 + Hardened Runtime)
+# while preserving Chrome (EQHXZ8M8AV), run the strict fingerprint gate, and output Stealth-Pilot-<version>-arm64.dmg.
 # Stop running profiles and the menu bar app first so extra virtual displays cannot cost Display P3:
 /usr/local/bin/sb stop --all || true; pkill -x StealthBrowser || true
 npm run build:dmg
+
+# Store Apple notarization credentials once, then build + notarize + sign appcast + publish release + bump Homebrew tap:
+xcrun notarytool store-credentials "StealthBrowser-Notary" --apple-id "<apple-id>" --team-id "3K364SBQT3"
+npm run release:macos -- --notarize --publish
 ```
 
 </details>

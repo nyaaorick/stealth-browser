@@ -42,12 +42,15 @@
 
 ## 快速上手
 
-### 方式一：macOS 应用安装包（推荐）
+### 方式一：Homebrew Cask 安装（推荐）
 
-1. 从 [**GitHub Releases**](https://github.com/nyaaorick/stealth-browser/releases/latest) 下载 **`Stealth Pilot.dmg`**。
-2. 将 **`Stealth Pilot.app`** 拖入 `/Applications` 并启动菜单栏图标。
-3. 点击右上角 **齿轮菜单** → **Install sb CLI** 安装 `/usr/local/bin/sb`。
-4. 执行首条命令：首次运行时会自动从 Google Omaha / Release 镜像拉取并校验官方原版 Google Chrome（`EQHXZ8M8AV`，SHA-256 严格验签）至应用外部目录：
+一行命令自动安装 **`Stealth Pilot.app`** 并链接 **`sb`** 命令行工具：
+
+```sh
+brew install --cask nyaaorick/tap/stealth-pilot
+```
+
+从 `/Applications` 打开 **Stealth Pilot**，在右上角 **齿轮菜单** 安装内核（或直接执行 `sb` 命令）即可自动从 Google Omaha / Release 镜像拉取并 SHA-256 校验官方原版 Google Chrome（`EQHXZ8M8AV`）。应用内置 **Sparkle 2** 自动更新（**齿轮菜单 → Check for Updates…**）。
 
 ```sh
 sb open https://example.com
@@ -57,9 +60,15 @@ sb hide          # 交还给离屏虚拟显示器并恢复自动化
 sb stop          # 保存标签页并彻底退出至 0 MB 内存
 ```
 
-> **提示：** `Stealth Pilot.app` 使用 Developer ID（`3K364SBQT3`）与 Hardened Runtime 签名。若首次打开尚未公证的 DMG 时 Gatekeeper 拦截，可运行一次 `xattr -dr com.apple.quarantine "/Applications/Stealth Pilot.app"`。
+### 方式二：直接下载 macOS DMG
 
-### 方式二：源码构建与开发
+1. 从 [**GitHub Releases**](https://github.com/nyaaorick/stealth-browser/releases/latest) 下载最新版 DMG（`Stealth-Pilot-*-arm64.dmg` / `Stealth Pilot.dmg`）。
+2. 将 **`Stealth Pilot.app`** 拖入 `/Applications` 并启动菜单栏图标。
+3. 点击右上角 **齿轮菜单** → **Install sb CLI** 安装 `/usr/local/bin/sb`。
+
+> **提示：** `Stealth Pilot.app` 使用 Developer ID（`3K364SBQT3`）、Hardened Runtime、Sparkle Ed25519 更新验签，并支持 Apple 官方公证（`scripts/build-dmg.sh --notarize`）。若下载了早期未公证版本（如 `v2.1.0`），首次打开前运行一次 `xattr -dr com.apple.quarantine "/Applications/Stealth Pilot.app"` 即可。
+
+### 方式三：源码构建与开发
 
 需要 macOS Apple Silicon（`darwin/arm64`）、**Node.js >= 20**、**Xcode Command Line Tools**（`clang`、`swiftc`）以及 `/Applications/Google Chrome.app`。
 
@@ -263,6 +272,9 @@ await closeBrowserGracefully(ctx);
 <summary><strong>构建、测试与 DMG 打包</strong></summary>
 
 ```sh
+# 下载并校验 Sparkle 2 框架与签名工具
+npm run sparkle:fetch
+
 # 同步并校验原版 Chrome 内核
 npm run sync-chrome
 npm run sync-chrome:check
@@ -270,9 +282,13 @@ npm run sync-chrome:check
 # 运行隔离性、凭据迁移、批量 RPC / sb ps、共享显示池 + 看门狗容灾、Geo 路由与内存管家测试
 npm test
 
-# 构建 Stealth Pilot.app、签名前端壳并保留 Chrome 原生签名、运行本地严格指纹验收并打包 DMG
+# 构建 Stealth Pilot.app（内嵌 Sparkle.framework）、由内而外签名前端壳并保留 Chrome 原生签名、运行严格指纹验收并打包 DMG
 /usr/local/bin/sb stop --all || true; pkill -x StealthBrowser || true
 npm run build:dmg
+
+# 首次配置 Apple 公证凭证后，一条命令完成构建、Apple 公证、Sparkle 签名、Release 发布与 Homebrew Tap 同步：
+xcrun notarytool store-credentials "StealthBrowser-Notary" --apple-id "<apple-id>" --team-id "3K364SBQT3"
+npm run release:macos -- --notarize --publish
 ```
 
 </details>

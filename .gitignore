@@ -1,6 +1,7 @@
 node_modules/
 data/
 dist/
+vendor/
 .DS_Store
 
 # runtime/ transient state & externally fetched Chrome kernel stay untracked;

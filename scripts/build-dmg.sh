@@ -4,9 +4,11 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+APP_VERSION="$(node -p "require('$ROOT_DIR/package.json').version")"
 APP="$ROOT_DIR/dist/Stealth Pilot.app"
-DMG="$ROOT_DIR/dist/Stealth Pilot.dmg"
+DMG="$ROOT_DIR/dist/Stealth-Pilot-${APP_VERSION}-arm64.dmg"
 DMG_ROOT="$ROOT_DIR/dist/dmg-root"
+SHA256_FILE="$ROOT_DIR/dist/SHA256SUMS.txt"
 SIGN_IDENTITY="${SB_SIGN_IDENTITY:-Developer ID Application: Pixel Psyche LLC (3K364SBQT3)}"
 NOTARY_PROFILE="${SB_NOTARY_PROFILE:-}"
 SKIP_GATE=0
@@ -52,6 +54,20 @@ EOF
       ;;
   esac
 done
+
+if [[ -n "$NOTARY_PROFILE" ]]; then
+  if ! NOTARY_CHECK="$(xcrun notarytool history --keychain-profile "$NOTARY_PROFILE" 2>&1)"; then
+    if [[ "$NOTARY_CHECK" == *"No Keychain password item found"* ]]; then
+      echo "error: Apple notarization Keychain profile \"$NOTARY_PROFILE\" is not configured." >&2
+      echo "Run this once with your Apple ID and App-Specific Password, then retry:" >&2
+      echo "  xcrun notarytool store-credentials \"$NOTARY_PROFILE\" --apple-id \"<apple-id>\" --team-id \"3K364SBQT3\"" >&2
+    else
+      echo "error: xcrun notarytool preflight failed for profile \"$NOTARY_PROFILE\":" >&2
+      echo "$NOTARY_CHECK" >&2
+    fi
+    exit 1
+  fi
+fi
 
 unregister_kernel() {
   local target="$1"
@@ -136,12 +152,21 @@ codesign --verify --verbose=4 "$DMG"
 clean_dmg_root
 
 if [[ -n "$NOTARY_PROFILE" ]]; then
-  echo "=== Step 6: Notarize & Staple Stealth Pilot.dmg ==="
+  echo "=== Step 6: Notarize & Staple $(basename "$DMG") ==="
   xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait
   xcrun stapler staple "$DMG"
   xcrun stapler validate "$DMG"
   spctl --assess --type open --context context:primary-signature --verbose=4 "$DMG"
+fi
+
+(
+  cd "$ROOT_DIR/dist"
+  shasum -a 256 "$(basename "$DMG")" > "$SHA256_FILE"
+)
+echo "✅ Wrote $(basename "$SHA256_FILE"): $(cat "$SHA256_FILE")"
+
+if [[ -n "$NOTARY_PROFILE" ]]; then
+  echo "✅ Signed & notarized DMG built at: $DMG"
 else
-  echo ""
   echo "✅ Signed self-use DMG built at: $DMG"
 fi

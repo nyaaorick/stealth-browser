@@ -5,6 +5,7 @@ import SwiftUI
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDelegate {
     private let store = AppStore.shared
     private let capture = DisplayCaptureManager()
+    private let updater = AppUpdater()
     private var hostState = MonitorHostState()
 
     private var statusItem: NSStatusItem!
@@ -27,6 +28,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     @MainActor
     private func setupMenuAndPopover() {
         NSApp.setActivationPolicy(.accessory)
+        updater.start()
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let btn = statusItem.button {
@@ -124,7 +126,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
 
     @MainActor
     private func makeHostController(isFloating: Bool) -> NSHostingController<MonitorView> {
-        let view = MonitorView(store: store, capture: capture, isFloatingHost: isFloating, onTogglePin: { [weak self] in
+        let view = MonitorView(store: store, capture: capture, updater: updater, isFloatingHost: isFloating, onTogglePin: { [weak self] in
             if self?.store.control == nil { self?.togglePinnedPanel() }
         })
         let host = NSHostingController(rootView: view)

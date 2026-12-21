@@ -3,6 +3,7 @@ import SwiftUI
 struct MonitorView: View {
     @ObservedObject var store: AppStore
     @ObservedObject var capture: DisplayCaptureManager
+    @ObservedObject var updater: AppUpdater
     let isFloatingHost: Bool
     let onTogglePin: () -> Void
     @ViewState private var editor: ProfileEditorSheet.Mode?
@@ -168,6 +169,13 @@ struct MonitorView: View {
                     store.uninstallKernel()
                 }
                 .disabled(store.busyAction != nil || !store.kernelStatus.installed)
+                Divider()
+                Button("Check for Updates…") {
+                    updater.checkForUpdates()
+                }
+                .disabled(!updater.canCheckForUpdates || store.control != nil)
+                Toggle("Automatically Check for Updates", isOn: $updater.automaticallyChecksForUpdates)
+                Text("Version \(updater.versionDisplay)")
                 Divider()
                 Button("Stop All Browsers (0 RAM)") {
                     store.stopAll()

@@ -426,11 +426,27 @@
     <section class="signup">
       <img src="./assets/icon.png" alt="" width="64" height="64" loading="lazy">
       <h2 data-i18n="cta.title">Download your agent's new browser.</h2>
-      <div class="actions">
-        <a class="button primary" href="https://github.com/nyaaorick/stealth-browser/releases/latest" target="_blank" rel="noopener noreferrer">
-          <svg width="18" height="18" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2v15m-7-7 7 7 7-7" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg><span data-i18n="hero.ctaDownload">Download</span>
-        </a>
-        <a class="button" href="https://github.com/nyaaorick/stealth-browser" target="_blank" rel="noopener noreferrer" data-i18n="hero.ctaGithub">GitHub</a>
+      <div class="cta-col">
+        <div class="actions">
+          <a class="button primary" href="https://github.com/nyaaorick/stealth-browser/releases/latest" target="_blank" rel="noopener noreferrer">
+            <svg width="18" height="18" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2v15m-7-7 7 7 7-7" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg><span data-i18n="hero.ctaDownload">Download</span>
+          </a>
+          <a class="button" href="https://github.com/nyaaorick/stealth-browser" target="_blank" rel="noopener noreferrer" data-i18n="hero.ctaGithub">GitHub</a>
+        </div>
+        <div class="cask-install">
+          <code id="cask-cmd">brew install --cask nyaaorick/tap/stealth-pilot</code>
+          <span class="cask-copy-wrap">
+            <button type="button" class="cask-copy" command="--copy" commandfor="cask-cmd" aria-label="Copy Homebrew Cask command">
+              <svg class="icon-copy" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+              </svg>
+              <svg class="icon-check" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M20 6 9 17l-5-5"/>
+              </svg>
+            </button>
+            <span class="cask-tip" role="status"></span>
+          </span>
+        </div>
       </div>
     </section>
   </main>

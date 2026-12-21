@@ -22,6 +22,14 @@
     <string>__VERSION__</string>
     <key>CFBundleVersion</key>
     <string>__BUILD__</string>
+    <key>SUFeedURL</key>
+    <string>https://nyaaorick.github.io/stealth-browser/appcast.xml</string>
+    <key>SUPublicEDKey</key>
+    <string>2dIVxkMSU4QXS+04SJu2CO3t3lwXZ2MMicqHFkxNd2A=</string>
+    <key>SUEnableAutomaticChecks</key>
+    <true/>
+    <key>SUScheduledCheckInterval</key>
+    <integer>86400</integer>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>

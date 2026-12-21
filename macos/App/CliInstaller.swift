@@ -3,21 +3,41 @@ import Foundation
 
 enum CliInstaller {
     static let targetPath = "/usr/local/bin/sb"
+    static let searchPaths = ["/usr/local/bin/sb", "/opt/homebrew/bin/sb"]
 
     static func inspect() -> (installed: Bool, detail: String) {
+        inspect(expected: AppPaths.sbExecutableURL.path, candidatePaths: searchPaths)
+    }
+
+    static func inspect(expected: String, candidatePaths: [String] = searchPaths) -> (installed: Bool, detail: String) {
         let fm = FileManager.default
-        let expected = AppPaths.sbExecutableURL.path
-        guard let attrs = try? fm.attributesOfItem(atPath: targetPath),
-              let type = attrs[.type] as? FileAttributeType else {
-            return (false, "Not installed")
-        }
-        if type == .typeSymbolicLink, let dest = try? fm.destinationOfSymbolicLink(atPath: targetPath) {
-            if dest == expected {
-                return (true, "Linked -> \(expected)")
+        let resolvedExpected = URL(fileURLWithPath: expected).resolvingSymlinksInPath().path
+        var fallbackDetail = "Not installed"
+
+        for candidate in candidatePaths {
+            guard let attrs = try? fm.attributesOfItem(atPath: candidate),
+                  let type = attrs[.type] as? FileAttributeType else {
+                continue
             }
-            return (false, "Symlink points elsewhere (\(dest))")
+            if type == .typeSymbolicLink, let dest = try? fm.destinationOfSymbolicLink(atPath: candidate) {
+                let resolvedDest: String
+                if dest.hasPrefix("/") {
+                    resolvedDest = URL(fileURLWithPath: dest).resolvingSymlinksInPath().path
+                } else {
+                    let parent = URL(fileURLWithPath: candidate).deletingLastPathComponent()
+                    resolvedDest = parent.appendingPathComponent(dest).resolvingSymlinksInPath().path
+                }
+                if dest == expected || resolvedDest == resolvedExpected {
+                    return (true, "Linked -> \(candidate)")
+                }
+                if fallbackDetail == "Not installed" {
+                    fallbackDetail = "Symlink at \(candidate) points elsewhere (\(dest))"
+                }
+            } else if fallbackDetail == "Not installed" {
+                fallbackDetail = "Existing non-symlink file at \(candidate)"
+            }
         }
-        return (false, "Existing non-symlink file at \(targetPath)")
+        return (false, fallbackDetail)
     }
 
     static func install() -> (ok: Bool, installed: Bool, detail: String) {

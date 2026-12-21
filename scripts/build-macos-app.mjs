@@ -7,6 +7,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
   PKG_ROOT,
   KERNEL_LOCK_PATH,
@@ -14,6 +15,20 @@ import {
   isExecutable,
   readKernelLock,
 } from '../src/runtime.mjs';
+import { ensureSparkle } from './fetch-sparkle.mjs';
+
+export function computeAppBuildVersion(version, override = process.env.SB_APP_BUILD) {
+  const manual = typeof override === 'string' ? override.trim() : '';
+  if (manual) return manual;
+  const match = String(version || '').trim().match(/^(\d+)\.(\d+)\.(\d+)(?:[.-].*)?$/);
+  if (!match) {
+    throw new Error(`Invalid app semver version "${version}" for CFBundleVersion computation`);
+  }
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  const patch = Number(match[3]);
+  return String(major * 10000 + minor * 100 + patch);
+}
 
 function run(cmd, args, opts = {}) {
   execFileSync(cmd, args, { stdio: 'inherit', cwd: PKG_ROOT, ...opts });
@@ -37,6 +52,7 @@ async function main() {
   }
 
   const pkg = JSON.parse(fs.readFileSync(path.join(PKG_ROOT, 'package.json'), 'utf8'));
+  const sparkle = await ensureSparkle();
   let lock;
   try {
     lock = readKernelLock(KERNEL_LOCK_PATH);
@@ -54,6 +70,7 @@ async function main() {
   const appDir = path.join(distDir, 'Stealth Pilot.app');
   const contentsDir = path.join(appDir, 'Contents');
   const macosDir = path.join(contentsDir, 'MacOS');
+  const frameworksDir = path.join(contentsDir, 'Frameworks');
   const helpersDir = path.join(contentsDir, 'Helpers');
   const resourcesDir = path.join(contentsDir, 'Resources');
   const jsDir = path.join(resourcesDir, 'js');
@@ -61,8 +78,14 @@ async function main() {
   console.log(`[build-app] cleaning ${appDir}`);
   removeBundleCleanly(appDir);
   fs.mkdirSync(macosDir, { recursive: true });
+  fs.mkdirSync(frameworksDir, { recursive: true });
   fs.mkdirSync(helpersDir, { recursive: true });
   fs.mkdirSync(jsDir, { recursive: true });
+
+  // 0. Stage Sparkle.framework with ditto to preserve internal symlinks.
+  console.log(`[build-app] staging Sparkle.framework v${sparkle.version} -> Contents/Frameworks`);
+  const stagedSparkle = path.join(frameworksDir, 'Sparkle.framework');
+  run('ditto', [sparkle.frameworkPath, stagedSparkle]);
 
   // 1. Compile native Swift CLI launcher (`sb`)
   console.log('[build-app] compiling macos/CLI/sb.swift');
@@ -83,6 +106,7 @@ async function main() {
     'swiftc', '-swift-version', '5', '-O',
     '-target', 'arm64-apple-macos13.0',
     '-warnings-as-errors',
+    '-F', sparkle.frameworkDir,
     '-framework', 'AppKit',
     '-framework', 'SwiftUI',
     '-framework', 'ScreenCaptureKit',
@@ -91,6 +115,9 @@ async function main() {
     '-framework', 'IOSurface',
     '-framework', 'QuartzCore',
     '-framework', 'CryptoKit',
+    '-framework', 'Sparkle',
+    '-Xlinker', '-rpath',
+    '-Xlinker', '@loader_path/../Frameworks',
     ...appSwiftFiles,
     '-o', path.join(macosDir, 'StealthBrowser'),
   ]);
@@ -174,9 +201,10 @@ async function main() {
 
   // 8. Write outer Contents/Info.plist and release-manifest.json
   const infoTemplate = fs.readFileSync(path.join(PKG_ROOT, 'macos', 'Info.plist.template'), 'utf8');
+  const appBuildVersion = computeAppBuildVersion(pkg.version || '2.0.0');
   const renderedPlist = infoTemplate
     .replaceAll('__VERSION__', String(pkg.version || '2.0.0'))
-    .replaceAll('__BUILD__', String(lock.bundleVersion || '1'));
+    .replaceAll('__BUILD__', appBuildVersion);
   fs.writeFileSync(path.join(contentsDir, 'Info.plist'), renderedPlist, 'utf8');
 
   const releaseManifest = {
@@ -198,7 +226,7 @@ async function main() {
   fs.renameSync(releaseManifestTmp, releaseManifestPath);
 
   // Strip xattrs from StealthBrowser-owned outer files.
-  for (const p of [macosDir, resourcesDir, stagedNode, stagedVdisplay, stagedEngineGuard, path.join(contentsDir, 'Info.plist')]) {
+  for (const p of [macosDir, frameworksDir, resourcesDir, stagedNode, stagedVdisplay, stagedEngineGuard, path.join(contentsDir, 'Info.plist')]) {
     try {
       execFileSync('xattr', ['-cr', p], { stdio: 'ignore' });
     } catch { /* ignore */ }
@@ -208,7 +236,9 @@ async function main() {
   console.log(`✅ Built ${sizeSummary} (slim on-demand bundle from ${path.basename(KERNEL_LOCK_PATH)}, locked Chrome v${lock.version})`);
 }
 
-main().catch((err) => {
-  console.error(`build-macos-app failed: ${err?.message || err}`);
-  process.exit(1);
-});
+if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
+  main().catch((err) => {
+    console.error(`build-macos-app failed: ${err?.message || err}`);
+    process.exit(1);
+  });
+}

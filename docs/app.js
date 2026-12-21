@@ -117,6 +117,8 @@
     $('.nav-links').ariaLabel = localize('Primary sections', '主要章节');
     $('.footer-nav').ariaLabel = localize('Footer links', '页脚链接');
     $('.demo-frame img').alt = localize('Stealth Pilot CLI and menu bar monitor demo', 'Stealth Pilot 命令行与菜单栏监控演示');
+    const caskBtn = $('.cask-copy');
+    if (caskBtn) caskBtn.setAttribute('aria-label', localize('Copy Homebrew Cask command', '复制 Homebrew Cask 安装命令'));
     $('#copy-feedback').textContent = '';
     renderDemo();
   }
@@ -199,6 +201,56 @@
       feedback.textContent = localize('Copy the selected text below.', '请复制下方选中的文本。');
     }
   });
+
+  const copyTimers = new WeakMap();
+  let lastCopyAnnouncement = '';
+
+  function reportCopy(button, ok) {
+    const tip = button.nextElementSibling;
+    if (!tip) return;
+    clearTimeout(copyTimers.get(button));
+    button.removeAttribute('data-copied');
+    button.removeAttribute('data-failed');
+    let msg = ok ? localize('Copied', '已复制') : localize('Copy failed', '复制失败');
+    if (msg === lastCopyAnnouncement) msg += '\u00A0';
+    lastCopyAnnouncement = msg;
+    tip.textContent = '';
+    void button.offsetWidth;
+    button.setAttribute(ok ? 'data-copied' : 'data-failed', '');
+    requestAnimationFrame(() => { tip.textContent = msg; });
+    copyTimers.set(button, setTimeout(() => {
+      button.removeAttribute('data-copied');
+      button.removeAttribute('data-failed');
+      tip.textContent = '';
+    }, 2000));
+  }
+
+  async function copyCommandTarget(button, target) {
+    const text = target.innerText.trim();
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      reportCopy(button, true);
+    } catch {
+      reportCopy(button, false);
+    }
+  }
+
+  if ('CommandEvent' in window) {
+    document.addEventListener('command', (event) => {
+      if (event.command === '--copy' && event.source instanceof Element && event.target instanceof Element) {
+        copyCommandTarget(event.source, event.target);
+      }
+    }, true);
+  } else {
+    document.addEventListener('click', (event) => {
+      if (event.defaultPrevented) return;
+      const button = event.target instanceof Element ? event.target.closest('button[command="--copy"]') : null;
+      if (!button) return;
+      const target = document.getElementById(button.getAttribute('commandfor') || '');
+      if (target) copyCommandTarget(button, target);
+    });
+  }
 
   const views = document.querySelectorAll('[data-preview]');
   for (const button of views) {

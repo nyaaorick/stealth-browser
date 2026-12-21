@@ -6,13 +6,16 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 
 import { PKG_ROOT } from '../src/runtime.mjs';
+import { computeAppBuildVersion } from '../scripts/build-macos-app.mjs';
+import { ensureSparkle } from '../scripts/fetch-sparkle.mjs';
 
 const IS_MACOS_ARM64 = process.platform === 'darwin' && process.arch === 'arm64';
 
-test('macOS app Swift sources compile cleanly with -warnings-as-errors', { skip: !IS_MACOS_ARM64 }, (t) => {
+test('macOS app Swift sources compile cleanly with -warnings-as-errors', { skip: !IS_MACOS_ARM64 }, async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-swift-app-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
+  const sparkle = await ensureSparkle();
   const appDir = path.join(PKG_ROOT, 'macos', 'App');
   const swiftFiles = fs.readdirSync(appDir)
     .filter((f) => f.endsWith('.swift'))
@@ -24,6 +27,7 @@ test('macOS app Swift sources compile cleanly with -warnings-as-errors', { skip:
     'swiftc', '-swift-version', '5', '-O',
     '-target', 'arm64-apple-macos13.0',
     '-warnings-as-errors',
+    '-F', sparkle.frameworkDir,
     '-framework', 'AppKit',
     '-framework', 'SwiftUI',
     '-framework', 'ScreenCaptureKit',
@@ -32,6 +36,9 @@ test('macOS app Swift sources compile cleanly with -warnings-as-errors', { skip:
     '-framework', 'IOSurface',
     '-framework', 'QuartzCore',
     '-framework', 'CryptoKit',
+    '-framework', 'Sparkle',
+    '-Xlinker', '-rpath',
+    '-Xlinker', '@loader_path/../Frameworks',
     ...swiftFiles,
     '-o', outBin,
   ], { cwd: PKG_ROOT, encoding: 'utf8', timeout: 60000 });
@@ -274,7 +281,10 @@ MainActor.assumeIsolated {
   assert.match(out, /OK: all monitor window state, layout, and AppKit checks passed/);
 });
 
-test('macOS app bundle template, entitlements, and signing script include microphone and camera access', { skip: !IS_MACOS_ARM64 }, () => {
+test('macOS app bundle template, Sparkle config, entitlements, and signing script are valid', { skip: !IS_MACOS_ARM64 }, () => {
+  assert.equal(computeAppBuildVersion('2.2.0', ''), '20200');
+  assert.equal(computeAppBuildVersion('2.2.0', '99999'), '99999');
+
   const entPath = path.join(PKG_ROOT, 'macos', 'entitlements', 'app.plist');
   const entitlements = JSON.parse(
     execFileSync('plutil', ['-convert', 'json', '-o', '-', entPath], { encoding: 'utf8' }),
@@ -294,9 +304,96 @@ test('macOS app bundle template, entitlements, and signing script include microp
     assert.equal(typeof info[key], 'string', `Expected string Info.plist key ${key}`);
     assert.ok(info[key].trim().length > 0, `Expected non-empty Info.plist key ${key}`);
   }
+  assert.equal(typeof info.SUFeedURL, 'string');
+  assert.match(info.SUFeedURL, /^https:\/\//);
+  assert.equal(typeof info.SUPublicEDKey, 'string');
+  assert.equal(Buffer.from(info.SUPublicEDKey.trim(), 'base64').length, 32);
+  assert.equal(info.SUEnableAutomaticChecks, true);
 
   const signScript = fs.readFileSync(path.join(PKG_ROOT, 'scripts', 'sign-macos.sh'), 'utf8');
   assert.match(signScript, /APP_ENTITLEMENTS="\$ENT_DIR\/app\.plist"/);
+  assert.match(signScript, /sign_bin "\$SPARKLE_VER\/XPCServices\/Installer\.xpc"/);
+  assert.match(signScript, /Downloader\.xpc/);
+  assert.match(signScript, /sign_bin "\$SPARKLE_VER\/Autoupdate"/);
+  assert.match(signScript, /sign_bin "\$SPARKLE_VER\/Updater\.app"/);
+  assert.match(signScript, /sign_bin "\$SPARKLE_FW"/);
+  assert.match(signScript, /otool -L "\$APP\/Contents\/MacOS\/StealthBrowser"/);
+  assert.match(signScript, /@rpath\/Sparkle\.framework\//);
   assert.match(signScript, /sign_bin "\$APP\/Contents\/MacOS\/StealthBrowser" "\$APP_ENTITLEMENTS"/);
   assert.match(signScript, /sign_bin "\$APP" "\$APP_ENTITLEMENTS"/);
+});
+
+test('CliInstaller inspects both /usr/local/bin/sb and /opt/homebrew/bin/sb symlinks', { skip: !IS_MACOS_ARM64 }, (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-cli-installer-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const stubPath = path.join(tmp, 'AppPathsStub.swift');
+  const driverPath = path.join(tmp, 'main.swift');
+  const outBin = path.join(tmp, 'cli-installer-test');
+
+  fs.writeFileSync(stubPath, `
+import Foundation
+enum AppPaths {
+    static var sbExecutableURL: URL {
+        URL(fileURLWithPath: "/Applications/Stealth Pilot.app/Contents/MacOS/sb")
+    }
+}
+`);
+  fs.writeFileSync(driverPath, `
+import Foundation
+
+func check(_ condition: @autoclosure () -> Bool, _ message: String) {
+    if !condition() {
+        fputs("Assertion failed: \\(message)\\n", stderr)
+        exit(1)
+    }
+}
+
+let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+let fm = FileManager.default
+let target = root.appendingPathComponent("Stealth Pilot.app/Contents/MacOS/sb").path
+try! fm.createDirectory(atPath: URL(fileURLWithPath: target).deletingLastPathComponent().path, withIntermediateDirectories: true)
+fm.createFile(atPath: target, contents: Data("#!/bin/sh\\nexit 0\\n".utf8))
+try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: target)
+
+let usrLocalSb = root.appendingPathComponent("usr-local-bin-sb").path
+let homebrewSb = root.appendingPathComponent("opt-homebrew-bin-sb").path
+
+check(!CliInstaller.inspect(expected: target, candidatePaths: [usrLocalSb, homebrewSb]).installed, "missing symlinks must report not installed")
+
+try! fm.createSymbolicLink(atPath: homebrewSb, withDestinationPath: target)
+let hbRes = CliInstaller.inspect(expected: target, candidatePaths: [usrLocalSb, homebrewSb])
+check(hbRes.installed && hbRes.detail.contains(homebrewSb), "Homebrew symlink slot must report installed")
+
+let otherTarget = root.appendingPathComponent("other-sb").path
+fm.createFile(atPath: otherTarget, contents: Data())
+try! fm.removeItem(atPath: homebrewSb)
+try! fm.createSymbolicLink(atPath: homebrewSb, withDestinationPath: otherTarget)
+check(!CliInstaller.inspect(expected: target, candidatePaths: [usrLocalSb, homebrewSb]).installed, "wrong symlink target must not report installed")
+
+try! fm.createSymbolicLink(atPath: usrLocalSb, withDestinationPath: target)
+let ulRes = CliInstaller.inspect(expected: target, candidatePaths: [usrLocalSb, homebrewSb])
+check(ulRes.installed && ulRes.detail.contains(usrLocalSb), "usr/local/bin symlink must report installed")
+
+try! fm.removeItem(atPath: usrLocalSb)
+fm.createFile(atPath: usrLocalSb, contents: Data())
+try! fm.removeItem(atPath: homebrewSb)
+check(!CliInstaller.inspect(expected: target, candidatePaths: [usrLocalSb, homebrewSb]).installed, "regular file must not report installed")
+
+print("OK: CliInstaller multi-path symlink inspection passed")
+`);
+
+  execFileSync('xcrun', [
+    'swiftc', '-swift-version', '5', '-O',
+    '-target', 'arm64-apple-macos13.0',
+    '-warnings-as-errors',
+    '-framework', 'AppKit',
+    path.join(PKG_ROOT, 'macos', 'App', 'CliInstaller.swift'),
+    stubPath,
+    driverPath,
+    '-o', outBin,
+  ], { cwd: PKG_ROOT, encoding: 'utf8', timeout: 60000 });
+
+  const out = execFileSync(outBin, [tmp], { encoding: 'utf8', timeout: 15000 });
+  assert.match(out, /OK: CliInstaller multi-path symlink inspection passed/);
 });
